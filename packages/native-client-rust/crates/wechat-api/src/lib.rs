@@ -1,5 +1,6 @@
 //! Authenticated, account-scoped native daemon API.
 mod actions;
+mod broadcast_tasks;
 
 mod calls;
 #[cfg(test)]
@@ -708,6 +709,10 @@ async fn create_account(
     let account = app
         .core
         .create_account_with_alias(&id, input.alias.as_deref())?;
+    // A new account has no workers yet: `start_workers` ran before it existed,
+    // and the broadcast scheduler would never look at its tasks. The call is
+    // idempotent, so accounts that already run keep their one set of workers.
+    app.core.start_workers()?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::to_value(account).map_err(anyhow::Error::from)?),
@@ -1456,6 +1461,7 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .api_route("/v1/accounts/{a}/events/stream", get(stream))
         .api_route("/v1/accounts/{a}/consumers/{consumer}/ack", post(ack))
         .layer(DefaultBodyLimit::max(128 * 1024))
+        .merge(broadcast_tasks::routes())
         .merge(media::routes())
         .merge(stickers::routes())
         .merge(actions::routes())
@@ -3017,9 +3023,19 @@ mod tests {
         let p = t.path().join("private/token");
         let first = provision_token(&p, true).unwrap();
         assert_eq!(first, provision_token(&p, true).unwrap());
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(provision_token(&p, true).is_err());
-        assert_eq!(fs::read_to_string(p).unwrap().trim(), first);
+        // Making a private file world-readable is a POSIX notion; Windows has
+        // no mode bits to relax here, so the relaxed-permission half is skipped.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(provision_token(&p, true).is_err());
+            assert_eq!(fs::read_to_string(&p).unwrap().trim(), first);
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(fs::read_to_string(&p).unwrap().trim(), first);
+        }
     }
     #[test]
     fn media_retry_errors_map_to_expected_http_statuses() {

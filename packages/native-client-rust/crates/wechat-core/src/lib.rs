@@ -1,6 +1,7 @@
 //! Account coordination, durable intents and profile application barriers.
 mod account_network;
 mod async_bridge;
+mod broadcast_worker;
 mod business_contacts;
 pub mod call_types;
 
@@ -31,9 +32,10 @@ mod quotes;
 mod read_view;
 pub use read_view::ReadTimings;
 mod long_link;
+mod metrics;
 mod sticker_control;
 mod sticker_handle;
-mod sticker_metadata_cache;
+mod scoped_cache;
 pub use sticker_handle::{StickerAccount, StickerId, StickerPackId, StickerPreparationId};
 mod sticker_types;
 mod stickers;

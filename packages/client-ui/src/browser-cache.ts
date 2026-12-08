@@ -113,6 +113,14 @@ const older = (a: string, b: string) =>
   decimal(a) && decimal(b) && BigInt(a) < BigInt(b);
 
 /** Optional browser replica. Credentials never enter this database. */
+/// Longest a request waits for the cache to reach disk.
+///
+/// Not an upstream limit: ordinary indexed-db writes here finish in a few
+/// milliseconds, and the largest snapshot (every contact of a 200k-row address
+/// book) still lands in hundreds. This leaves an order of magnitude of headroom
+/// while staying far below the 30 s request timeout.
+const FLUSH_TIMEOUT_MS = 1500;
+
 export class BrowserCache {
   readonly namespace: string[];
   readonly mediaBudget: number;
@@ -333,8 +341,19 @@ export class BrowserCache {
     this.tail = queued.catch(() => {});
     return queued;
   }
+  /** Wait for the queued writes, but never block a request on them.
+   *
+   * Every write request is held behind this, and a single IndexedDB transaction
+   * that never completes (no oncomplete/onerror after an abort, which WebView2
+   * does produce) leaves `tail` pending forever — which then holds every send,
+   * save and upload behind it. Persisting the cache is an optimisation, so a
+   * write that has not finished within this window is left to finish on its own.
+   */
   async flush() {
-    await this.tail;
+    await Promise.race([
+      this.tail,
+      new Promise<void>((resolve) => setTimeout(resolve, FLUSH_TIMEOUT_MS)),
+    ]);
   }
   private async rows<T = Row>(
     tx: IDBTransaction,

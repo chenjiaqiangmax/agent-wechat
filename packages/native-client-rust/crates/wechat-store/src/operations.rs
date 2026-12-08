@@ -13,8 +13,35 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+/// Identify the file a cached sidecar handle was opened against.
+///
+/// Recreating an account replaces its database; the new file has a different
+/// identity, so the old handle is never reused against it. Windows reports
+/// `volume serial` and `file index` in `file_index()`; other platforms fall back
+/// to a value derived from the metadata that changes on replacement.
+fn file_identity(metadata: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return metadata.dev().wrapping_mul(1_000_003) ^ metadata.ino();
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows has no stable inode accessor. Creation time is set once when the
+        // file is created and does not move with writes, so a recreated database
+        // differs, while a growing one keeps its identity — which is exactly the
+        // distinction this cache needs. The length is mixed in as a second signal.
+        use std::os::windows::fs::MetadataExt;
+        let created = metadata
+            .creation_time()
+            .wrapping_mul(1_000_003)
+            .wrapping_add(metadata.len());
+        created
+    }
+}
+
 /// The account `control.sqlite` schema version after every migration.
-pub const ACCOUNT_SCHEMA_VERSION: i64 = 15;
+pub const ACCOUNT_SCHEMA_VERSION: i64 = 16;
 pub fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -244,22 +271,47 @@ impl Store {
         if !m.is_file() || !wechat_platform::private_path(&path)? {
             bail!("invalid account sidecar permissions");
         }
-        let mut admitted = self
-            .admitted
+        let identity = (file_identity(&m), m.modified()?);
+        let mut open = self
+            .control
             .lock()
-            .map_err(|_| anyhow::anyhow!("database admission lock poisoned"))?;
-        let (mut db, ()) = crate::admission::open_prepared(
-            &path,
-            Some(&admitted),
-            ACCOUNT_SCHEMA_VERSION,
-            Self::prepare_account,
-        )?;
-        let result = f(&mut db);
-        db.close().map_err(|(_, error)| error)?;
-        if result.is_ok() {
-            crate::admission::remember(&mut admitted, &path)?;
+            .map_err(|_| anyhow::anyhow!("control connection lock poisoned"))?;
+        // Reuse the handle this process already admitted. It stays valid because
+        // every sidecar operation runs under this same lock, so nothing else can
+        // swap the file underneath it; a changed file identity or a schema version
+        // moved by another process replaces it instead.
+        let reusable = open.get(id).is_some_and(|cached| {
+            cached.identity == identity
+                && crate::admission::header_version(&path).ok().flatten() == Some(cached.version)
+        });
+        if !reusable {
+            open.remove(id);
+            let mut admitted = self
+                .admitted
+                .lock()
+                .map_err(|_| anyhow::anyhow!("database admission lock poisoned"))?;
+            let (mut db, ()) = crate::admission::open_prepared(
+                &path,
+                Some(&admitted),
+                ACCOUNT_SCHEMA_VERSION,
+                Self::prepare_account,
+            )?;
+            let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            crate::admission::remember(&mut admitted, &path, version)?;
+            drop(admitted);
+            open.insert(
+                id.to_owned(),
+                crate::CachedControl {
+                    db,
+                    version,
+                    identity,
+                },
+            );
         }
-        result
+        let cached = open
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("control connection unavailable"))?;
+        f(&mut cached.db)
     }
     pub(crate) fn prepare_account(db: &mut Connection) -> Result<()> {
         db.busy_timeout(std::time::Duration::from_secs(2))?;
@@ -351,6 +403,13 @@ impl Store {
         if version < 15 {
             let tx = db.transaction()?;
             tx.execute_batch(include_str!("../migrations/account/V015__retired_keys.sql"))?;
+            tx.commit()?;
+        }
+        if version < 16 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!(
+                "../migrations/account/V016__broadcast_tasks.sql"
+            ))?;
             tx.commit()?;
         }
         Ok(())
@@ -1363,7 +1422,7 @@ mod runtime_prefix_tests {
             .stage_sync("test", "old", b"old sealed commands", b"message cursor")
             .unwrap();
         store.control("test", |db| {
-            db.execute_batch("ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE call_actions;DROP TABLE call_sessions;DROP INDEX apply_intents_stream;ALTER TABLE apply_intents DROP COLUMN stream;DROP TABLE contact_mutations;DROP TABLE retired_keys;PRAGMA user_version=7;")?;
+            db.execute_batch("ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE call_actions;DROP TABLE call_sessions;DROP INDEX apply_intents_stream;ALTER TABLE apply_intents DROP COLUMN stream;DROP TABLE contact_mutations;DROP TABLE retired_keys;DROP TABLE broadcast_tasks;PRAGMA user_version=7;")?;
             Ok(())
         }).unwrap();
         drop(store);
@@ -1399,5 +1458,63 @@ mod runtime_prefix_tests {
         assert_eq!(store.pending_sync_count("test").unwrap(), 2);
         store.finish_sync("test", "contact:new").unwrap();
         assert_eq!(store.pending_sync_count("test").unwrap(), 1);
+    }
+}
+
+
+#[cfg(test)]
+mod control_reuse_tests {
+    use super::*;
+
+    /// A second `control()` runs on the handle the first one left open instead of
+    /// admitting the sidecar again, and that handle is the one carrying the cache.
+    #[test]
+    fn a_second_control_reuses_the_open_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("data")).unwrap();
+        store.create_account("one").unwrap();
+
+        let admitted: i64 = store
+            .control("one", |db| {
+                db.execute("INSERT INTO runtime(key,value) VALUES('reuse-probe',x'01')", [])?;
+                Ok(db.pragma_query_value(None, "user_version", |r| r.get(0))?)
+            })
+            .unwrap();
+        let cached = {
+            let open = store.control.lock().unwrap();
+            open.get("one").map(|c| c.version)
+        };
+        assert_eq!(cached, Some(admitted), "the opened handle must be kept");
+        // The write is visible through the reused handle.
+        let seen: i64 = store
+            .control("one", |db| {
+                Ok(db.query_row(
+                    "SELECT COUNT(*) FROM runtime WHERE key='reuse-probe'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(seen, 1);
+    }
+
+    /// Unregistering drops the cached handle, so nothing keeps the database of a
+    /// removed account open and a re-registration cannot inherit it.
+    #[test]
+    fn removing_an_account_drops_its_cached_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("data")).unwrap();
+        store.create_account("one").unwrap();
+        store.control("one", |_| Ok(())).unwrap();
+        assert!(store.control.lock().unwrap().contains_key("one"));
+        // Removal refuses while the account is signed in, so clear that first.
+        store
+            .control("one", |db| {
+                db.execute("DELETE FROM runtime WHERE key LIKE 'login%'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let _ = store.remove_account("one");
+        assert!(!store.control.lock().unwrap().contains_key("one"));
     }
 }

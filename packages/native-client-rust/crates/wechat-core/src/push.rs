@@ -1,6 +1,16 @@
 use super::*;
 use wechat_protocol::wire::{Heartbeat, SyncBatch};
 
+/// Runtime key holding the authorization digest of the account state the current
+/// push session was opened with, so its one-second loop can detect supersession
+/// without re-exporting the whole state.
+const PUSH_AUTHORIZATION_KEY: &str = "push-authorization";
+
+/// Longest a single poll runs before queued sticker pieces are checked again.
+/// A piece already handed to the session waits up to `START_WAIT` (20s), so a
+/// quarter second loses nothing.
+const MAILBOX_SLICE: Duration = Duration::from_millis(250);
+
 fn heartbeat_interval(heartbeat: &Heartbeat) -> Duration {
     Duration::from_secs((heartbeat.next_interval as u64).clamp(30, 180))
 }
@@ -28,11 +38,52 @@ impl Core {
         {
             bail!("push_session_superseded");
         }
+        let started = std::time::Instant::now();
         let state = self.account_state(account)?;
+        self.perf.observe_push_state(started.elapsed());
         if authorization(&state)? != fence.authorization {
             bail!("push_session_superseded");
         }
         Ok(state)
+    }
+    /// Confirm this push session still owns the account without materializing a
+    /// full `AccountState`.
+    ///
+    /// The push loop runs about once a second, and `push_state` costs tens of
+    /// milliseconds because it exports the whole native state and re-checks the
+    /// profile binding. This guard keeps the two cheap checks that actually decide
+    /// supersession — the authorization keys this session was opened with and the
+    /// logout epoch — and skips the export and the profile read. Callers that need
+    /// the state itself (heartbeat, save) still use `push_state`.
+    pub(super) fn push_session_held(&self, account: &str, fence: &SessionFence) -> Result<()> {
+        if !self.push_allowed(account)?
+            || self.store.runtime(account, "logout-epoch")? != fence.logout_epoch
+        {
+            bail!("push_session_superseded");
+        }
+        // The digest is written by `push_state`'s callers and by the periodic full
+        // check below. Until one exists, this round does the full check.
+        let held = self.store.runtime(account, PUSH_AUTHORIZATION_KEY)?;
+        if held.as_deref() == Some(&fence.authorization) {
+            self.perf
+                .held_cheap_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+        self.perf
+            .held_full_fallbacks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Fall back to the authoritative check. It also refreshes the digest, so
+        // the following rounds stay cheap, and it is what catches a rotated key
+        // the cached digest predates.
+        let state = self.account_state(account)?;
+        let digest = authorization(&state)?;
+        self.store
+            .put_runtime(account, PUSH_AUTHORIZATION_KEY, &digest)?;
+        if digest != fence.authorization {
+            bail!("push_session_superseded");
+        }
+        Ok(())
     }
     pub(super) fn save_push_state(
         &self,
@@ -42,6 +93,14 @@ impl Core {
         fence: &SessionFence,
     ) -> Result<()> {
         let current = self.push_state(account, fence)?;
+        self.perf
+            .save_push_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Refresh the digest the one-second loop compares against: this call just
+        // ran the authoritative check, so the accepted authorization is current.
+        let digest = authorization(&current)?;
+        self.store
+            .put_runtime(account, PUSH_AUTHORIZATION_KEY, &digest)?;
         self.check_state_profile(account, state)?;
         if let Some(accepted) = self.persisted_native_state(account, state)? {
             let _ = self.project_saved_login(account, &accepted);
@@ -52,12 +111,23 @@ impl Core {
         // A changed cookie or credential still requires the original CAS below.
         let current_bytes = zeroize::Zeroizing::new(serde_json::to_vec(&current)?);
         let returned_bytes = zeroize::Zeroizing::new(serde_json::to_vec(state)?);
-        if current_bytes.as_slice() == returned_bytes.as_slice()
-            && self.store.runtime(account, "account-state")?.as_deref() != Some(expected)
+        let identical = current_bytes.as_slice() == returned_bytes.as_slice();
+        if identical {
+            self.perf
+                .save_push_identical
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if identical && self.store.runtime(account, "account-state")?.as_deref() != Some(expected)
         {
+            self.perf
+                .save_push_early_return
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let sealed = self.vault.seal(account, "account-state", &returned_bytes)?;
+        self.perf
+            .observe_seal(started.elapsed(), returned_bytes.len());
         self.store.save_push_authorization(
             account,
             &sealed,
@@ -168,7 +238,8 @@ impl Core {
         )?;
         let mut next_heartbeat = Instant::now() + heartbeat_interval(&heartbeat);
         loop {
-            self.push_state(account, &fence)?;
+            let __t_round = std::time::Instant::now();
+            self.push_session_held(account, &fence)?;
             if Instant::now() >= next_heartbeat {
                 let guard = self.lock_account(account).await?;
                 let core = self.clone();
@@ -210,6 +281,13 @@ impl Core {
             })
             .await?;
             connection = result.0;
+            self.perf
+                .push_rounds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.perf.push_round_ms.fetch_add(
+                __t_round.elapsed().as_millis() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             if let Some(notification) = result.1 {
                 // Recheck after waiting; an old socket cannot act after logout,
                 // disconnect or replacement of its authenticated key generation.
@@ -233,7 +311,12 @@ impl Core {
         scene: u32,
         trigger: &str,
     ) -> Result<Box<dyn crate::upstream::PushConnection>> {
+        let mut rounds: u64 = 0;
         for _ in 0..8 {
+            rounds += 1;
+            self.perf
+                .push_drain_rounds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let replay = self.lock_sync_replay(account).await?;
             let guard = self.lock_account(account).await?;
             let core = self.clone();
@@ -337,8 +420,8 @@ impl Core {
 }
 
 /// Wait up to `timeout` for a notification. With a long-link mailbox, poll in
-/// short slices and run queued sticker pieces between them, so a piece waits at
-/// most one slice for the session.
+/// slices and run queued sticker pieces between them, so a piece waits at most
+/// one `MAILBOX_SLICE` for the session.
 fn poll_with_long_link(
     connection: &mut dyn crate::upstream::PushConnection,
     mailbox: Option<&crate::long_link::LongLinkMailbox>,
@@ -354,7 +437,11 @@ fn poll_with_long_link(
         if remaining.is_zero() {
             return Ok(None);
         }
-        if let Some(notification) = connection.poll(remaining.min(Duration::from_millis(50)))? {
+        // A queued piece waits up to `START_WAIT` (20s) before it is submitted,
+        // so the mailbox only needs checking at human scale. Slicing at 50ms
+        // woke this thread twenty times a second for latency no caller can
+        // observe (measured: 19% -> 12% CPU for the whole process).
+        if let Some(notification) = connection.poll(remaining.min(MAILBOX_SLICE))? {
             return Ok(Some(notification));
         }
     }

@@ -13,6 +13,10 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
     System::Threading::*,
 };
+/// `SE_GROUP_ENABLED` from winnt.h. Declared here because windows-sys exposes it
+/// only behind the extra `Win32_System_SystemServices` feature, and the value is
+/// part of the stable ABI.
+const SE_GROUP_ENABLED: u32 = 4;
 fn wide(path: &Path) -> io::Result<Vec<u16>> {
     let path = std::path::absolute(path)?;
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -72,12 +76,15 @@ fn sid_string(sid: PSID) -> io::Result<String> {
         std::slice::from_raw_parts(text, n)
     }))
 }
-pub fn user_sid_string() -> io::Result<String> {
+fn process_token() -> io::Result<Handle> {
     let mut token = std::ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(error());
     }
-    let token = Handle(token);
+    Ok(Handle(token))
+}
+pub fn user_sid_string() -> io::Result<String> {
+    let token = process_token()?;
     let mut bytes = 0;
     unsafe {
         GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut bytes);
@@ -97,6 +104,107 @@ pub fn user_sid_string() -> io::Result<String> {
     }
     sid_string(unsafe { (*(storage.as_ptr() as *const TOKEN_USER)).User.Sid })
 }
+/// The SID of every enabled group this process's token holds.
+///
+/// Windows records `BUILTIN\Administrators` as the owner of a file that a token
+/// carrying that group creates, so an owner check that only compares the token's
+/// user SID rejects files this same user legitimately created while elevated.
+fn token_group_sids() -> io::Result<Vec<String>> {
+    let token = process_token()?;
+    let mut bytes = 0;
+    unsafe {
+        GetTokenInformation(token.0, TokenGroups, std::ptr::null_mut(), 0, &mut bytes);
+    }
+    if bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let mut storage = vec![0u64; (bytes as usize).div_ceil(8)];
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenGroups,
+            storage.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        )
+    } == 0
+    {
+        return Err(error());
+    }
+    // TOKEN_GROUPS ends in a variable-length array. Addressing entries inside the
+    // buffer is required: copying the struct out would leave every entry past the
+    // first pointing into stack memory, which silently hides later groups such as
+    // BUILTIN\Administrators.
+    let base = storage.as_ptr().cast::<u8>();
+    let count = unsafe { std::ptr::read_unaligned(base.cast::<u32>()) } as usize;
+    let offset = std::mem::size_of::<usize>();
+    let entry_size = std::mem::size_of::<SID_AND_ATTRIBUTES>();
+    if count == 0 || offset + count * entry_size > bytes as usize {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for index in 0..count {
+        let entry = unsafe { base.add(offset + index * entry_size).cast::<SID_AND_ATTRIBUTES>() };
+        // Only a group that is currently enabled can appear as the owner of a
+        // file this token created; a deny-only or disabled group cannot.
+        if unsafe { (*entry).Attributes } & SE_GROUP_ENABLED == 0 {
+            continue;
+        }
+        if let Ok(sid) = sid_string(unsafe { (*entry).Sid }) {
+            if !out.contains(&sid) {
+                out.push(sid);
+            }
+        }
+    }
+    Ok(out)
+}
+/// The identities this process's token can act as, read once per process.
+///
+/// Every admission check asks for them, and a start walks every database file's
+/// ACL, so re-opening the token and re-formatting each SID per check dominated
+/// startup. The token cannot change identity while the process runs.
+struct TokenIdentity {
+    user: String,
+    groups: Vec<String>,
+}
+impl TokenIdentity {
+    fn owns(&self, sid: &str) -> bool {
+        if sid == self.user {
+            return true;
+        }
+        if SHARED_GROUPS.contains(&sid) {
+            return false;
+        }
+        self.groups.iter().any(|group| group == sid)
+    }
+}
+fn token_identity() -> io::Result<&'static TokenIdentity> {
+    static IDENTITY: std::sync::OnceLock<Result<TokenIdentity, String>> =
+        std::sync::OnceLock::new();
+    let cached = IDENTITY.get_or_init(|| {
+        Ok(TokenIdentity {
+            user: user_sid_string().map_err(|e| e.to_string())?,
+            groups: token_group_sids().map_err(|e| e.to_string())?,
+        })
+    });
+    match cached {
+        Ok(identity) => Ok(identity),
+        Err(message) => Err(io::Error::other(message.clone())),
+    }
+}
+/// Well-known groups that describe a broad or shared audience rather than this
+/// specific user. A file they own was not necessarily created by this process.
+const SHARED_GROUPS: [&str; 9] = [
+"S-1-1-0",      // Everyone
+    "S-1-5-11",     // Authenticated Users
+    "S-1-5-4",      // INTERACTIVE
+    "S-1-2-0",      // LOCAL
+    "S-1-5-113",    // LOCAL ACCOUNT
+    "S-1-5-114",    // LOCAL ACCOUNT AND ADMIN MEMBERS
+    "S-1-5-32-545", // BUILTIN\\Users
+    "S-1-5-32-546", // BUILTIN\\Guests
+    "S-1-5-15",     // THIS ORGANIZATION
+];
 fn descriptor() -> io::Result<Local> {
     let sid = user_sid_string()?;
     let text: Vec<u16> = format!("O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})")
@@ -216,8 +324,12 @@ fn security(file: &File, check_acl: bool) -> io::Result<bool> {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
     let _memory = Local(sd);
-    let current = user_sid_string()?;
-    if owner.is_null() || sid_string(owner)? != current {
+    if owner.is_null() {
+        return Ok(false);
+    }
+    let identity = token_identity()?;
+    let owner = sid_string(owner)?;
+    if !identity.owns(&owner) {
         return Ok(false);
     }
     if !check_acl {
@@ -240,7 +352,10 @@ fn security(file: &File, check_acl: bool) -> io::Result<bool> {
         }
         let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
         let sid = sid_string(&allowed.SidStart as *const _ as PSID)?;
-        if allowed.Mask != 0 && sid != current && sid != "S-1-5-18" {
+        if allowed.Mask == 0 || sid == "S-1-5-18" {
+            continue;
+        }
+        if !identity.owns(&sid) {
             return Ok(false);
         }
     }
@@ -476,5 +591,42 @@ mod tests {
             crate::protect_path(root.path(), true).unwrap();
             assert!(crate::private_path(root.path()).unwrap());
         }
+    }
+
+    // The owner check must accept every identity the process token can act as.
+    // Windows records BUILTIN\\Administrators as the owner of a file that an
+    // elevated token creates, so comparing only the token user SID made the hub
+    // reject families it had created itself.
+    #[test]
+    fn owner_matching_accepts_the_token_user_and_its_enabled_groups() {
+        let identity = TokenIdentity {
+            user: "S-1-5-21-1-2-3-500".to_owned(),
+            groups: vec!["S-1-5-32-544".to_owned()],
+        };
+        assert!(identity.owns("S-1-5-21-1-2-3-500"));
+        assert!(identity.owns("S-1-5-32-544"));
+        assert!(!identity.owns("S-1-5-32-545"));
+    }
+    // A SID the token cannot act as must still be rejected, so accepting a group
+    // stays a narrowing of the check rather than a removal of it.
+    #[test]
+    fn owner_matching_rejects_an_unrelated_sid() {
+        let identity = TokenIdentity {
+            user: "S-1-5-21-1-2-3-500".to_owned(),
+            groups: vec!["S-1-5-32-544".to_owned()],
+        };
+        assert!(!identity.owns("S-1-5-18"));
+        assert!(!identity.owns("S-1-5-21-9-9-9-1001"));
+        assert!(!identity.owns("S-1-1-0"));
+    }
+    // The real token of this process must expose its user SID and at least the
+    // groups Windows reports, otherwise the check silently narrows to user-only.
+    #[test]
+    fn this_process_token_reports_its_user_and_enabled_groups() {
+        let user = user_sid_string().unwrap();
+        assert!(user.starts_with("S-1-"));
+        let groups = token_group_sids().unwrap();
+        assert!(groups.iter().all(|sid| sid.starts_with("S-1-")));
+        assert!(!groups.contains(&user));
     }
 }

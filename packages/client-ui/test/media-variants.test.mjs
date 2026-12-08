@@ -182,3 +182,110 @@ test("image previews fall back to thumbnails without bypassing the download thre
   assert.equal(canAutoRetrieve({ variant: "thumbnail" }), true);
   assert.equal(canAutoRetrieve({ kind: "voice", variant: "normal" }), true);
 });
+test("chat bubbles paint the thumbnail first and upgrade to standard", async () => {
+  const { imageFirstPaint } = await import("../src/media-variants.ts");
+  const thumbnail = {
+    id: "thumb",
+    variant: "thumbnail",
+    state: "available",
+    actualVariant: "thumbnail",
+  };
+  const standard = {
+    id: "std",
+    variant: "standard",
+    state: "pending",
+    retryable: true,
+  };
+
+  // A retryable standard copy is coming, so the few-KB thumbnail leads.
+  assert.equal(imageFirstPaint([thumbnail, standard], false), thumbnail);
+  // Already decoded into the page: no reason to bounce through the blurry copy.
+  assert.equal(imageFirstPaint([thumbnail, standard], true), standard);
+  // No thumbnail stored at all falls through to the sharp copy.
+  assert.equal(imageFirstPaint([standard], false), standard);
+  // Nothing advertised is not an image we can paint.
+  assert.equal(imageFirstPaint([], false), undefined);
+});
+
+test("a bubble falls back to its cached thumbnail when standard will never arrive", async () => {
+  const { imageFirstPaint } = await import("../src/media-variants.ts");
+  const thumbnail = {
+    id: "thumb",
+    variant: "thumbnail",
+    state: "available",
+    actualVariant: "thumbnail",
+  };
+  for (const standard of [
+    // Failed and not retryable: the sharper copy is gone for good.
+    { id: "std", variant: "standard", state: "failed", retryable: false },
+    // Failed but still retryable: the fetch will be attempted, but until it
+    // lands the thumbnail is what there is to show.
+    { id: "std", variant: "standard", state: "failed", retryable: true },
+    // Expired and unsupported are equally final.
+    { id: "std", variant: "standard", state: "expired", retryable: true },
+    { id: "std", variant: "standard", state: "unsupported", retryable: true },
+  ])
+    assert.equal(
+      imageFirstPaint([thumbnail, standard], false),
+      thumbnail,
+      `expected the cached thumbnail for standard state=${standard.state}`,
+    );
+  // The one case where nothing can be painted: both copies are dead.
+  assert.equal(
+    imageFirstPaint(
+      [
+        { id: "thumb", variant: "thumbnail", state: "failed", retryable: false },
+        { id: "std", variant: "standard", state: "failed", retryable: false },
+      ],
+      false,
+    ).id,
+    "std",
+  );
+  // A stored thumbnail still loses to an in-memory standard copy.
+  assert.equal(
+    imageFirstPaint(
+      [thumbnail, { ...thumbnail, id: "std", variant: "standard" }],
+      true,
+    ).id,
+    "std",
+  );
+});
+
+test("a pending thumbnail is never painted as if it were cached", async () => {
+  const { imageFirstPaint } = await import("../src/media-variants.ts");
+  const pendingThumb = {
+    id: "thumb",
+    variant: "thumbnail",
+    state: "pending",
+    retryable: true,
+  };
+  const standard = {
+    id: "std",
+    variant: "standard",
+    state: "pending",
+    retryable: true,
+  };
+  // `cachedVariant` requires state === "available"; a pending thumbnail is not
+  // something the cache can serve, so the standard descriptor is returned.
+  assert.equal(imageFirstPaint([pendingThumb, standard], false), standard);
+});
+
+test("a bubble whose standard copy is available still leads with the thumbnail", async () => {
+  const { imageFirstPaint } = await import("../src/media-variants.ts");
+  const thumbnail = {
+    id: "thumb",
+    variant: "thumbnail",
+    state: "available",
+    actualVariant: "thumbnail",
+  };
+  const standard = {
+    id: "std",
+    variant: "standard",
+    state: "available",
+    actualVariant: "standard",
+  };
+  // Not in the page's memory cache yet (a fresh reload), so two stages.
+  assert.equal(imageFirstPaint([thumbnail, standard], false), thumbnail);
+  // In memory: go straight to the sharp copy.
+  assert.equal(imageFirstPaint([thumbnail, standard], true), standard);
+});

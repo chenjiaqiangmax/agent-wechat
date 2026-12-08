@@ -6,6 +6,7 @@ pub use admission::{
     DatabaseMemberInspection, WalInspection,
 };
 mod authorization;
+pub mod broadcast;
 mod call_actions;
 pub use call_actions::{CallActionRecord, CallLocalEndReason, CallSessionStatus};
 mod checkpoint;
@@ -58,6 +59,7 @@ pub(crate) fn trim_events(db: &Connection) -> rusqlite::Result<usize> {
     )
 }
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -179,8 +181,30 @@ pub struct Store {
     pub server_id: String,
     db: Mutex<Connection>,
     admitted: Mutex<admission::AdmissionCache>,
+    /// Sidecar connections kept open per account.
+    ///
+    /// Every `control()` used to open the account database, run its work and
+    /// close it again. Opening is cheap in isolation, but admission can fall back
+    /// to copying the whole file and running `quick_check` over it — minutes once
+    /// the sidecar grew. The connection is reusable because all sidecar work is
+    /// already serialized by the registry lock in `control()`, so keeping one open
+    /// hands the next caller a ready handle instead of repeating admission.
+    ///
+    /// Keyed by account; dropped by `remove_account` before the files go away.
+    control: Mutex<std::collections::BTreeMap<String, CachedControl>>,
     _lease: Arc<Lease>,
     snapshot: Option<(String, Mutex<Connection>)>,
+}
+
+/// One open sidecar connection plus what it was admitted against.
+pub(crate) struct CachedControl {
+    pub(crate) db: Connection,
+    /// Schema version the header carried when this handle was opened, so a
+    /// migration from another process can be noticed and the handle replaced.
+    pub(crate) version: i64,
+    /// File identity of the main database when opened: a different inode means
+    /// the account was recreated and this handle points at the old file.
+    pub(crate) identity: (u64, SystemTime),
 }
 
 impl Store {
@@ -219,6 +243,7 @@ impl Store {
             server_id,
             db: Mutex::new(db),
             admitted: Mutex::new(Default::default()),
+            control: Mutex::new(Default::default()),
             _lease: Arc::new(lease),
             snapshot: None,
         })

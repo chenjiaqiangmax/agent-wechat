@@ -33,7 +33,20 @@ const RETAINED: &str = "retained";
 const OPENING: &str = "opening";
 #[path = "admission_wal.rs"]
 mod wal;
-pub(crate) type AdmissionCache = BTreeMap<PathBuf, Family>;
+/// What the process already admitted for one database path.
+///
+/// `version` is the schema version observed when admission last succeeded. The
+/// cheap re-entry path compares it against the header, so a re-opened database
+/// still has to state the version it was admitted with.
+pub(crate) struct Admitted {
+    version: i64,
+}
+impl Admitted {
+    pub(crate) fn version(&self) -> i64 {
+        self.version
+    }
+}
+pub(crate) type AdmissionCache = BTreeMap<PathBuf, Admitted>;
 struct Member {
     file: File,
     length: u64,
@@ -248,6 +261,34 @@ fn check(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Schema version claimed by a database's header, or `None` when the path is not
+/// a settled SQLite file: missing, too small, wrong magic, or carrying a pending
+/// rollback journal. Cheap by construction — no connection, no scan.
+pub(crate) fn header_version(path: &Path) -> Result<Option<i64>> {
+    let journal = member_path(path, "-journal")?;
+    match fs::symlink_metadata(&journal) {
+        Ok(m) if m.is_file() && m.len() > 0 => return Ok(None),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() < 100 {
+        return Ok(None);
+    }
+    let mut file = fs::File::open(path)?;
+    let mut header = [0; 100];
+    if file.read_exact(&mut header).is_err() {
+        return Ok(None);
+    }
+    if &header[..16] != b"SQLite format 3\0" {
+        return Ok(None);
+    }
+    Ok(Some(i64::from(i32::from_be_bytes(
+        header[60..64].try_into().unwrap(),
+    ))))
+}
+
 pub(crate) fn open_prepared<T>(
     path: &Path,
     cache: Option<&AdmissionCache>,
@@ -267,15 +308,19 @@ pub(crate) fn open_prepared<T>(
         "database must be private and stable"
     );
     drop(permission_probe);
-    if cache
-        .and_then(|c| c.get(path))
-        .map(|known| known.unchanged(path))
-        .transpose()?
-        .unwrap_or(false)
-    {
-        let mut db = connect(path)?;
-        let value = prepare(&mut db)?;
-        return Ok((db, value));
+    // Re-entry fast path. Once this process has admitted the database, the full
+    // byte-for-byte family comparison, the two full copies and the three
+    // `quick_check` sweeps only re-prove what admission already established.
+    // They are what made every `control()` cost a copy of the whole sidecar once
+    // the database grew past ~180 MB and the WAL could not settle. What still has
+    // to hold on every re-entry: the file is a regular private SQLite file, no
+    // rollback journal is pending, and it is the schema version we admitted.
+    if let Some(known) = cache.and_then(|c| c.get(path)) {
+        if header_version(path)?.is_some_and(|version| version == known.version) {
+            let mut db = connect(path)?;
+            let value = prepare(&mut db)?;
+            return Ok((db, value));
+        }
     }
     let family = Family::read(path)?;
     let parent = path.parent().context("database needs a parent")?;
@@ -414,13 +459,12 @@ fn space_hint(path: &Path, needed: u64) -> impl Fn(anyhow::Error) -> anyhow::Err
     }
 }
 
-pub(crate) fn remember(cache: &mut AdmissionCache, path: &Path) -> Result<()> {
-    // Retained handles establish identity across platforms; bound their number
-    // when a daemon serves a large account registry.
+pub(crate) fn remember(cache: &mut AdmissionCache, path: &Path, version: i64) -> Result<()> {
+    // Bound the number of admitted paths when a daemon serves a large registry.
     if cache.len() >= 64 && !cache.contains_key(path) {
         cache.pop_first();
     }
-    cache.insert(path.to_owned(), Family::read(path)?);
+    cache.insert(path.to_owned(), Admitted { version });
     Ok(())
 }
 
@@ -819,6 +863,61 @@ pub fn read_accounts_immutable(registry_path: &Path) -> Result<Vec<crate::Accoun
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// A database that this process already admitted, with a live WAL, must take
+    /// the cheap re-entry path. Before this existed, every `control()` copied the
+    /// whole sidecar (here twice) and ran `quick_check` three times, which turned
+    /// into minutes once the real sidecar passed 180 MB.
+    #[test]
+    fn readmission_with_a_live_wal_does_not_copy_or_check_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database(dir.path(), 7);
+        let mut cache = AdmissionCache::new();
+        cache.insert(path.clone(), Admitted { version: 7 });
+
+        // A non-empty WAL is what a running hub always has, and what made
+        // `settled()` answer false on every call.
+        private(&member_path(&path, "-wal").unwrap(), b"live wal bytes");
+
+        let before = scratch_directories(dir.path());
+        let mut opened = 0;
+        for _ in 0..3 {
+            let (db, ()) = open_prepared(&path, Some(&cache), 7, |_| Ok(())).unwrap();
+            let kept: String = db.query_row("SELECT value FROM t", [], |r| r.get(0)).unwrap();
+            assert_eq!(kept, "kept");
+            db.close().map_err(|(_, e)| e).unwrap();
+            opened += 1;
+        }
+        assert_eq!(opened, 3);
+        assert_eq!(
+            scratch_directories(dir.path()),
+            before,
+            "re-entry must not create validation copies"
+        );
+    }
+
+    /// A pending rollback journal means an interrupted writer; the header alone
+    /// is not enough to admit the file.
+    #[test]
+    fn a_pending_journal_is_not_admitted_on_the_cheap_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database(dir.path(), 7);
+        private(&member_path(&path, "-journal").unwrap(), b"rollback");
+        assert_eq!(header_version(&path).unwrap(), None);
+    }
+
+    fn scratch_directories(parent: &Path) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(parent) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .filter(|name| name.starts_with(SCRATCH))
+            .collect();
+        names.sort();
+        names
+    }
 
     fn database(directory: &Path, version: i64) -> PathBuf {
         let path = directory.join("store.sqlite");

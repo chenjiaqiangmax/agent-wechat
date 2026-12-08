@@ -2,8 +2,21 @@ use sha2::{Digest, Sha256};
 
 // Shipped classifier constants; membership is exact and case sensitive.
 pub(super) fn deleted_contact_local_type(username: &str) -> i64 {
+    // A group keeps its own local_type, exactly as an ordinary row does; only
+    // the flag bit and the membership row decide that it was left. Writing the
+    // address-book value here would turn a group row into a contact row.
+    if username.ends_with("@chatroom") {
+        return DELETED_ROOM_LOCAL_TYPE;
+    }
     3 + i64::from(classified_account(username))
 }
+/// `local_type` a group row keeps after its removal command applies. The
+/// profile fixture for a left group (`projection.rs`) uses `2`; a group is
+/// never re-typed through the address-book classifier.
+pub(super) const DELETED_ROOM_LOCAL_TYPE: i64 = 2;
+/// `is_in_chat_room` a group row carries once its membership is gone. The
+/// profile reader treats `1` as "joined"; the left-group fixture uses `2`.
+pub(super) const LEFT_ROOM_IS_IN_CHAT_ROOM: i64 = 2;
 /// The Linux 4.1.13.26 client's account classifier (`0x7393820`). Contact
 /// removal stores its result in `local_type`; session entry (status opcode 2)
 /// prepares a session only for peers it classifies.

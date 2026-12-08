@@ -61,6 +61,7 @@ const icons: Record<string, string> = {
   sun: "M12 3V1M12 23v-2M3 12H1M23 12h-2M5 5 3 3M21 21l-2-2M3 21l2-2M19 5l2-2M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0Z",
   server: "M3 3h18v7H3zM3 14h18v7H3zM7 6h.01M7 17h.01",
   help: "M12 17h.01M9 9a3 3 0 1 1 4 3v2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
+  clock: "M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
 };
 
 export function Icon({ name }: { name: string }) {

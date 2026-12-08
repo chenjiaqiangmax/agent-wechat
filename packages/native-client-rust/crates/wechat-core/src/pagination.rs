@@ -59,6 +59,7 @@ impl Core {
                 &reader,
                 own.as_deref(),
                 None,
+                "all",
             )?
             .into_iter()
             .find(|m| m["username"] == username);
@@ -119,11 +120,33 @@ impl Core {
         }
         let reader = self.profile_reader_owned(account)?;
         let own = self.profile_username(account)?;
-        let mut item = self
-            .catalog_rows(account, kind, None, &reader, own.as_deref(), None)?
-            .into_iter()
-            .find(|r| r["id"] == id)
-            .context("no rows")?;
+        let mut item = if kind == "contacts" {
+            // One row by id: `contacts_by_usernames` is a single indexed-ish
+            // lookup, while walking `catalog_rows` would page through the whole
+            // table to keep a single row. Group ids are excluded here exactly as
+            // the list form excludes them.
+            let wanted = [id.to_owned()];
+            let found = reader.contacts_by_usernames(&wanted)?;
+            let contact = found.get(id).context("no rows")?;
+            if contact.is_group {
+                bail!("no rows");
+            }
+            json!({
+                "id": contact.username,
+                "username": contact.username,
+                "displayName": contact.label,
+                "nickname": contact.nickname,
+                "remark": contact.remark,
+                "alias": contact.alias,
+                "relation": crate::runtime::contact_requests::contact_relation(contact),
+                "version": reader.generation(),
+            })
+        } else {
+            self.catalog_rows(account, kind, None, &reader, own.as_deref(), None, "all")?
+                .into_iter()
+                .find(|r| r["id"] == id)
+                .context("no rows")?
+        };
         if kind == "threads" {
             self.thread_summaries(
                 account,
@@ -162,6 +185,7 @@ impl Core {
         {
             bail!("invalid_request");
         }
+        let __t_total = std::time::Instant::now();
         let relation = q.relation.as_deref().unwrap_or("friend");
         if (kind != "contacts" && q.relation.is_some())
             || !matches!(relation, "friend" | "non_contact" | "unknown" | "all")
@@ -189,6 +213,36 @@ impl Core {
         if !(1..=200).contains(&limit) {
             bail!("invalid_request");
         }
+        // A contacts continuation resolves only the ids this page delivers. The
+        // catalog walk it used to run rebuilt every row to keep `limit` of them,
+        // which made each of the N continuation requests cost N pages.
+        // A continuation decodes the retained view to learn which ids this page
+        // delivers. `paginate_values` needs the same view again for the frame it
+        // builds, so the decoded result is carried over instead of decoding the
+        // cursor, reading and unsealing the view, and validating expiry twice.
+        let mut contacts_continuation: Option<Vec<String>> = None;
+        let mut contacts_frame: Option<(String, View, String, i64, usize)> = None;
+        if kind == "contacts" {
+            if let Some(cursor) = q.cursor.as_deref() {
+                let (decoded, view, boundary, start) =
+                    self.pagination_continuation(account, &query, cursor)?;
+                contacts_continuation = Some(
+                    view.ids
+                        .iter()
+                        .skip(start)
+                        .take(limit)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                contacts_frame = Some((
+                    decoded.view.clone(),
+                    view,
+                    boundary,
+                    decoded.expires,
+                    start,
+                ));
+            }
+        }
         let selected = if kind == "messages" {
             q.cursor
                 .as_deref()
@@ -211,11 +265,41 @@ impl Core {
         } else {
             None
         };
+        let __t_reader = std::time::Instant::now();
         let reader = self.profile_reader_owned(account)?;
+        self.perf.cat_reader_ms.fetch_add(
+            __t_reader.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let own = self.profile_username(account)?;
         // A continuation resolves retained IDs against the current generation.
         // New arrivals and renames cannot change the original view membership.
-        let rows = if let Some(ids) = selected {
+        // One-shot index probe: which indexes the contact table actually has
+        // decides whether the per-page `username>?` scan is a seek or a full
+        // table sort. Reported once per process through the perf dump.
+        if kind == "contacts"
+            && self
+                .perf
+                .cat_index_probed
+                .swap(1, std::sync::atomic::Ordering::Relaxed)
+                == 0
+        {
+            if let Some(schema) = reader
+                .schemas()
+                .iter()
+                .find(|s| s.database.contains("contact.db"))
+            {
+                if let Some(table) = schema.tables.iter().find(|t| t.name == "contact") {
+                    let names: Vec<&str> =
+                        table.indexes.iter().map(|i| i.name.as_str()).collect();
+                    crate::metrics::record_index_probe(&names);
+                }
+            }
+        }
+        let __t_rows = std::time::Instant::now();
+        let rows = if let Some(ids) = contacts_continuation {
+            self.contact_rows_by_ids(&reader, &ids)?
+        } else if let Some(ids) = selected {
             let mut peers = BTreeMap::new();
             let mut sources = Vec::with_capacity(ids.len());
             for (id, peer) in ids {
@@ -278,38 +362,86 @@ impl Core {
                 &reader,
                 own.as_deref(),
                 message_limit,
+                relation,
             )?
         };
-        let rows = if kind == "contacts" && relation != "all" {
-            rows.into_iter()
-                .filter(|row| row["relation"] == relation)
-                .collect()
-        } else {
-            rows
-        };
+        self.perf.cat_rows_ms.fetch_add(
+            __t_rows.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        match kind {
+            "messages" => &self.perf.cat_messages,
+            "threads" => &self.perf.cat_threads,
+            "contacts" => &self.perf.cat_contacts,
+            _ => &self.perf.cat_other,
+        }
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let __t_tail = std::time::Instant::now();
+        // `relation` is pushed into the contact query; the rows already match.
+        let __t_meta = std::time::Instant::now();
         let metadata = json!({"sourceGeneration":reader.generation(),"coverage":reader.coverage(),"order":rows.iter().map(|r|r["id"].clone()).collect::<Vec<_>>()});
-        let mut page = self.paginate_values(account, &query, q, rows, metadata)?;
+        self.perf.cat_meta_ms.fetch_add(
+            __t_meta.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.perf.cat_order_rows.fetch_add(
+            rows.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let __t_paginate = std::time::Instant::now();
+        let mut page =
+            self.paginate_values_with_frame(account, &query, q, rows, metadata, contacts_frame)?;
+        self.perf.cat_paginate_ms.fetch_add(
+            __t_paginate.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if kind == "threads" {
+            // Enriching the conversation list reads muted/pinned state, labels,
+            // group avatar members and each thread's latest message. It is the
+            // largest unmeasured part of the tail, so it gets its own timer.
+            let __t_summaries = std::time::Instant::now();
             self.thread_summaries(
                 account,
                 page["items"].as_array_mut().context("invalid page")?,
                 &reader,
                 own.as_deref(),
             )?;
+            self.perf.cat_summaries_ms.fetch_add(
+                __t_summaries.elapsed().as_millis() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         } else if matches!(kind, "contacts" | "groups" | "members") {
+            let __t_classify = std::time::Instant::now();
             self.classify_peers(
                 page["items"].as_array_mut().context("invalid page")?,
                 &reader,
             )?;
+            self.perf.cat_classify_ms.fetch_add(
+                __t_classify.elapsed().as_millis() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         if kind == "contacts" {
+            let __t_privacy = std::time::Instant::now();
             self.add_contact_privacy(
                 account,
                 own.as_deref(),
                 &reader,
                 page["items"].as_array_mut().context("invalid page")?,
             )?;
+            self.perf.cat_privacy_ms.fetch_add(
+                __t_privacy.elapsed().as_millis() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
+        self.perf.cat_tail_ms.fetch_add(
+            __t_tail.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.perf.cat_total_ms.fetch_add(
+            __t_total.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok(page)
     }
     pub(crate) fn paginate_values(
@@ -319,6 +451,20 @@ impl Core {
         q: &CatalogQuery,
         rows: Vec<Value>,
         metadata: Value,
+    ) -> Result<Value> {
+        self.paginate_values_with_frame(account, query, q, rows, metadata, None)
+    }
+    /// Same as [`Self::paginate_values`], reusing a continuation the caller has
+    /// already decoded. Decoding reads the retained view out of the store under
+    /// its control lock; doing it twice per continuation request was the cost.
+    fn paginate_values_with_frame(
+        &self,
+        account: &str,
+        query: &str,
+        q: &CatalogQuery,
+        rows: Vec<Value>,
+        metadata: Value,
+        frame: Option<(String, View, String, i64, usize)>,
     ) -> Result<Value> {
         let limit = q.limit.unwrap_or(50);
         if !(1..=200).contains(&limit) {
@@ -336,7 +482,9 @@ impl Core {
                 ))
             })
             .collect::<Result<_>>()?;
-        let (view_id, view, boundary, expires, start) = if let Some(encoded) = &q.cursor {
+        let (view_id, view, boundary, expires, start) = if let Some(frame) = frame {
+            frame
+        } else if let Some(encoded) = &q.cursor {
             let (cursor, view, boundary, start) =
                 self.pagination_continuation(account, query, encoded)?;
             (cursor.view, view, boundary, cursor.expires, start)
@@ -434,6 +582,50 @@ impl Core {
         object.insert("viewExpiresAt".into(), json!(expires));
         Ok(result)
     }
+
+    /// Build catalog rows for an explicit, ordered set of contact usernames.
+    ///
+    /// Used by continuations: the retained view already fixes membership and
+    /// order, so only the delivered slice needs resolving. Missing ids are
+    /// omitted, matching what a tombstoned row does on the walk path.
+    fn contact_rows_by_ids(
+        &self,
+        reader: &ProfileReader,
+        ids: &[String],
+    ) -> Result<Vec<Value>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let found = reader.contacts_by_usernames(ids)?;
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(contact) = found.get(id) else {
+                // The view retains membership; a row the snapshot no longer
+                // holds is a tombstone, exactly as the walk path renders it.
+                rows.push(json!({
+                    "id": id,
+                    "deleted": true,
+                    "version": reader.generation(),
+                }));
+                continue;
+            };
+            if contact.is_group {
+                continue;
+            }
+            rows.push(json!({
+                "id": contact.username,
+                "username": contact.username,
+                "displayName": contact.label,
+                "nickname": contact.nickname,
+                "remark": contact.remark,
+                "alias": contact.alias,
+                "relation": crate::runtime::contact_requests::contact_relation(contact),
+                "version": reader.generation(),
+            }));
+        }
+        Ok(rows)
+    }
+
     fn catalog_rows(
         &self,
         account: &str,
@@ -442,6 +634,7 @@ impl Core {
         reader: &ProfileReader,
         own: Option<&str>,
         message_limit: Option<usize>,
+        relation: &str,
     ) -> Result<Vec<Value>> {
         let mut result = Vec::new();
         let mut cursor = None;
@@ -503,6 +696,9 @@ impl Core {
             return Ok(result);
         }
         loop {
+            self.perf
+                .cat_pages
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let q = ListQuery {
                 limit: Some(200),
                 cursor: cursor.clone(),
@@ -537,8 +733,18 @@ impl Core {
                     (page.items.into_iter().map(|t|{let id=t.username;let kind=if id.ends_with("@chatroom"){"group"}else if id=="filehelper"||id.starts_with("weixin"){"system"}else{"direct"};Ok(json!({"id":id,"peerId":id,"accountId":account,"kind":kind,"displayName":t.label,"unreadCount":t.unread_count,"readStateVersion":Self::read_state_hash(&id,reader.generation(),versions.get(&id).map(String::as_str).unwrap_or("0"))?,"history":{"coverage":"partial","localCount":null},"version":reader.generation()}))}).collect::<Result<Vec<_>>>()?,page.next_cursor)
                 }
                 "contacts" => {
-                    let page = reader.contacts(&q)?;
-                    (page.items.into_iter().filter(|c|!c.is_group).map(|c|json!({"id":c.username,"username":c.username,"displayName":c.label,"nickname":c.nickname,"remark":c.remark,"alias":c.alias,"relation":crate::runtime::contact_requests::contact_relation(&c),"version":reader.generation()})).collect(),page.next_cursor)
+                    // Membership and group exclusion are SQL-expressible, so they
+                    // run inside the query instead of after every page has been
+                    // walked. Without this the loop below scans the whole table
+                    // to deliver a 50-row page.
+                    let filter = match relation {
+                        "friend" => wechat_profile::RelationFilter::Friend,
+                        "non_contact" => wechat_profile::RelationFilter::NonContact,
+                        "unknown" => wechat_profile::RelationFilter::Unknown,
+                        _ => wechat_profile::RelationFilter::All,
+                    };
+                    let page = reader.contacts_filtered(&q, filter)?;
+                    (page.items.into_iter().map(|c|json!({"id":c.username,"username":c.username,"displayName":c.label,"nickname":c.nickname,"remark":c.remark,"alias":c.alias,"relation":crate::runtime::contact_requests::contact_relation(&c),"version":reader.generation()})).collect(),page.next_cursor)
                 }
                 "groups" => {
                     let page = reader.groups(&q)?;

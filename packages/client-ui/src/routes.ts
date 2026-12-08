@@ -15,6 +15,7 @@ export type RouteName =
   | "media"
   | "info"
   | "contacts"
+  | "broadcast"
   | "friend-requests"
   | "new-chat"
   | "settings";
@@ -29,6 +30,7 @@ export type Route =
   | { name: "media"; server: string; account: string; thread: string; message: string }
   | { name: "info"; server: string; account: string; thread: string }
   | { name: "contacts"; server: string; account: string }
+  | { name: "broadcast"; server: string; account: string }
   | { name: "friend-requests"; server: string; account: string }
   | { name: "new-chat"; server: string; account: string }
   | { name: "settings"; server: string; account: string };
@@ -97,6 +99,11 @@ export const routeTable: readonly RouteEntry[] = [
     pattern: "/{server}/{account}/contacts",
     name: "contacts",
     description: "The contact list of an account.",
+  },
+  {
+    pattern: "/{server}/{account}/broadcast",
+    name: "broadcast",
+    description: "Scheduled group messages: daily or weekly tasks with their own text and groups.",
   },
   {
     pattern: "/{server}/{account}/new-chat",

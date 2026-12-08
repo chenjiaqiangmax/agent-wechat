@@ -171,7 +171,11 @@ type OperationGates = BTreeMap<(String, String), Arc<AsyncMutex<()>>>;
 #[doc(hidden)]
 pub struct CoreShared {
     account_calls: Mutex<AccountCalls>,
-    pub(crate) sticker_metadata: crate::sticker_metadata_cache::StickerMetadataCache,
+    pub(crate) sticker_metadata:
+        crate::scoped_cache::ScopedCache<std::sync::Arc<Vec<u8>>>,
+    /// Decoded image previews, so scrolling back does not re-decode the source.
+    pub(crate) preview_bytes:
+        crate::scoped_cache::ScopedCache<crate::media::CachedPreview>,
     native_accounts: Mutex<BTreeMap<String, Option<wechat_protocol::NativeClient>>>,
     /// Mailboxes of connected native push sessions, for long-link sticker pieces.
     pub(crate) long_links: Mutex<BTreeMap<String, Arc<crate::long_link::LongLinkMailbox>>>,
@@ -210,6 +214,9 @@ pub struct CoreShared {
     pub(crate) official_profiles: AsyncMutex<()>,
     pub stopping: AtomicBool,
     pub(crate) read_pools: Mutex<BTreeMap<String, Arc<crate::read_view::ReadPool>>>,
+    /// Performance counters for the current investigation; inert unless
+    /// `WECHAT_PERF_LOG` is set.
+    pub(crate) perf: crate::metrics::PerfCounters,
     /// Attachments whose whole content was checked, so a byte range of them can
     /// be served without reading the rest; see `media_content_stream`.
     pub(crate) verified_content: Mutex<crate::media::VerifiedContent>,
@@ -416,8 +423,18 @@ impl Core {
             snapshot_reader: None,
             live_store: None,
             shared: Arc::new(CoreShared {
+                perf: Default::default(),
                 account_calls: Mutex::new(AccountCalls::default()),
-                sticker_metadata: Default::default(),
+                sticker_metadata: crate::scoped_cache::ScopedCache::new(
+                    std::time::Duration::from_secs(60),
+                    64,
+                    128 * 1024,
+                ),
+                preview_bytes: crate::scoped_cache::ScopedCache::new(
+                    std::time::Duration::from_secs(300),
+                    96,
+                    512 * 1024,
+                ),
                 native_accounts: Mutex::new(BTreeMap::new()),
                 long_links: Mutex::new(BTreeMap::new()),
                 account_wakers: Mutex::new(BTreeMap::new()),
@@ -865,6 +882,7 @@ impl Core {
     }
     pub fn logout_local(&self, account: &str) -> Result<()> {
         self.sticker_metadata.invalidate_account(account);
+        self.preview_bytes.invalidate_account(account);
         self.disconnect(account)?;
         let stamp = now();
         let mut op = Operation {
@@ -2409,6 +2427,9 @@ impl Core {
     /// Starts independent serialized account workers. A reconnect does not open
     /// a QR challenge; operator login remains an explicit operation.
     pub fn start_workers(self: &Arc<Self>) -> Result<()> {
+        // Counter dump is opt-in through WECHAT_PERF_LOG; without it this spawns
+        // nothing and the counters cost one relaxed atomic increment each.
+        crate::metrics::spawn_dump(&self.shared, std::time::Duration::from_secs(15));
         if !self.startup_profiles_recovered.swap(true, Ordering::AcqRel) {
             if let Err(error) = self.recover_managed_profiles() {
                 self.startup_profiles_recovered
@@ -2430,6 +2451,7 @@ impl Core {
             self.store.clear_runtime(&account.id, "history-caught-up")?;
             self.start_push_worker(&account.id)?;
             self.start_received_media_worker(&account.id);
+            self.start_broadcast_worker(&account.id);
             let core = self.clone();
             let waker = self.account_waker(&account.id);
             tokio::spawn(async move {
@@ -2601,7 +2623,8 @@ impl Core {
                 }
                 let _ = core.settle_stale_streaming_voices(&owned, chrono::Utc::now().timestamp());
                 let retry_delay = core.next_incoming_group_retry_delay(&owned, 30)?;
-                if core.push_connected(&owned) {
+                let __pc = core.push_connected(&owned);
+                if __pc {
                     return Ok((true, retry_delay, None));
                 }
                 if !allow_poll_heartbeat {

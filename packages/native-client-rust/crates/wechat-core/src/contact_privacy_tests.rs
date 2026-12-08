@@ -1320,3 +1320,176 @@ async fn contact_updates_take_privacy_or_a_remark_and_validate_the_remark() {
         );
     }
 }
+
+/// A continuation resolves only the ids its own page delivers. Walking the
+/// whole catalog again for each of N pages used to make one full inventory read
+/// cost N*N contact-table pages, which is what the catalog counters showed.
+#[test]
+fn contact_continuation_pages_do_not_rebuild_the_catalog() {
+    let (_temp, core) = super::super::groups::tests::fixture();
+    // Several friends so the view spans more than one page at limit=1.
+    for (index, name) in ["alpha-friend", "beta-friend", "gamma-friend"]
+        .iter()
+        .enumerate()
+    {
+        set_fields(&core, name, &[("flag", "1")]);
+        let _ = index;
+    }
+
+    let before = core
+        .perf
+        .cat_pages
+        .load(std::sync::atomic::Ordering::Relaxed);
+
+    let first = core
+        .catalog_page(
+            "one",
+            "contacts",
+            None,
+            &CatalogQuery {
+                limit: Some(1),
+                relation: Some("friend".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut cursor = first["nextCursor"].as_str().map(str::to_owned);
+    let mut collected = first["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let pages_after_first =
+        core.perf
+            .cat_pages
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
+
+    // Walk every continuation and record how many pages each one costs.
+    while let Some(encoded) = cursor {
+        let before_page = core
+            .perf
+            .cat_pages
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let page = core
+            .catalog_page(
+                "one",
+                "contacts",
+                None,
+                &CatalogQuery {
+                    limit: Some(1),
+                    cursor: Some(encoded),
+                    relation: Some("friend".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cost = core
+            .perf
+            .cat_pages
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before_page;
+        assert_eq!(
+            cost, 0,
+            "a continuation must not walk the catalog, but cost {cost} pages"
+        );
+        for row in page["items"].as_array().unwrap() {
+            assert_eq!(row["relation"], "friend");
+            collected.push(row["id"].as_str().unwrap().to_owned());
+        }
+        cursor = page["nextCursor"].as_str().map(str::to_owned);
+    }
+
+    // Every friend appears exactly once, in one stable order.
+    let mut unique = collected.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), collected.len(), "duplicated rows across pages");
+    assert!(
+        pages_after_first > 0,
+        "the first page should have walked the catalog"
+    );
+}
+
+/// The page-level privacy decoration resolves the control-side `unresolved`
+/// markers in one read. A per-row read would take the sidecar locks once per
+/// friend, which is what made a 200-row page cost 200 of them.
+///
+/// This pins both halves of the batched contract: a marked contact is reported
+/// unresolved, an unmarked one is not, and the two are told apart within the
+/// same page.
+#[test]
+fn batched_privacy_resolution_distinguishes_marked_and_unmarked_contacts() {
+    let (_temp, core) = super::super::groups::tests::fixture();
+
+    // Three friends; only `marked` carries an unresolved marker. The key is the
+    // same one `invalidate_contact_privacy` writes, so the batched read has to
+    // find it through the same format.
+    // `ordinary_privacy_contact` needs a plain individual: local_type 1, no
+    // '@', not a workspace account and a friend flag.
+    for name in ["marked", "clean", "other"] {
+        set_fields(&core, name, &[("flag", "1"), ("local_type", "1")]);
+    }
+    core.store
+        .put_runtime("one", "contact-privacy-unresolved:marked", b"receipt")
+        .unwrap();
+
+    let page = core
+        .catalog_page(
+            "one",
+            "contacts",
+            None,
+            &CatalogQuery {
+                limit: Some(50),
+                relation: Some("friend".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let items = page["items"].as_array().unwrap();
+
+    let by_id = |id: &str| {
+        items
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from the page"))
+    };
+    assert_eq!(
+        by_id("marked")["privacyUnavailable"],
+        "contact_privacy_unresolved",
+        "a marked contact must report the unresolved reason"
+    );
+    assert!(
+        by_id("clean").get("privacyUnavailable").is_none(),
+        "an unmarked contact must not be reported unresolved"
+    );
+    assert!(
+        by_id("other").get("privacyUnavailable").is_none(),
+        "an unmarked contact must not be reported unresolved"
+    );
+}
+
+#[test]
+fn profile_schema_serializes_the_shared_reports() {
+    // `schemas()` hands out `Arc<SchemaReport>` so a reader does not copy the
+    // whole table/column description on every page. `profile_schema` is the
+    // place that turns those handles into JSON, so it is where a shared report
+    // could silently serialize as nothing.
+    let (_temp, core) = super::super::groups::tests::fixture();
+    let schema = core.profile_schema("one").unwrap();
+    let schemas = schema["schemas"]
+        .as_array()
+        .expect("the profile must report a schema array");
+    assert!(!schemas.is_empty(), "a readable profile has at least one database");
+    let first = &schemas[0];
+    assert!(
+        first["database"].as_str().is_some_and(|d| !d.is_empty()),
+        "a shared report must still name its database: {first}"
+    );
+    assert!(
+        first["tables"].as_array().is_some_and(|t| !t.is_empty()),
+        "a shared report must still carry its tables: {first}"
+    );
+    assert_eq!(schema["accountId"], "one");
+}

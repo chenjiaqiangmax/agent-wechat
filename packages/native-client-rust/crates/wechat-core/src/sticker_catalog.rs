@@ -42,7 +42,10 @@ impl Core {
         let mut state = self.session_state(account, &fence)?;
         let result = cdn_transfer(permit, self, account, || {
             self.sticker_metadata
-                .get(key, || self.native_request(account, &mut state, fetch))
+                .get_with(key, |bytes| bytes.len(), || {
+                    self.native_request(account, &mut state, fetch)
+                        .map(std::sync::Arc::new)
+                })
         });
         self.session_state(account, &fence)?;
         Ok((*result?).clone())

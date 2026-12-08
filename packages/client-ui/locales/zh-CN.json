@@ -685,7 +685,8 @@
     "wechatSignQrCode": "微信登录二维码",
     "wechatSignedOutSignAgain": "微信已退出登录，请重新登录。",
     "writeTextQuotedReplyFiles": "请为引用回复输入文字。文件将作为独立消息发送。",
-    "you": "我"
+    "you": "我",
+    "broadcast": "定时群发"
   },
   "media": {
     "acceptedLoadingMessage": "已接收 · 正在加载消息…",

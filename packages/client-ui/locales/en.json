@@ -487,7 +487,8 @@
     "you": "You",
     "findPerson": "Add contact",
     "searchContacts": "Search contacts",
-    "searchConversations": "Search conversations"
+    "searchConversations": "Search conversations",
+    "broadcast": "Scheduled messages"
   },
   "media": {
     "acceptedLoadingMessage": "Accepted · loading message…",

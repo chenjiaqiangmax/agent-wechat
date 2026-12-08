@@ -5,6 +5,7 @@ import {
 } from "@agent-wechat/shared";
 import type { BrowserCache } from "./browser-cache.ts";
 import { cachedVariant } from "./media-variants.ts";
+import { blobPart } from "./blob-part.ts";
 
 type Preview = { url: string; contentType: string; byteLength: number };
 type Entry = {
@@ -43,16 +44,25 @@ export class MediaPreviewCache {
   private maxBytes: number;
   private maxEntries: number;
   private persistent?: BrowserCache;
+  /**
+   * Which stored copy a caller wants. Chat images default to the preview when one
+   * is advertised; Saved stickers need the original so an animated GIF keeps
+   * animating, except where the platform already reduces motion.
+   */
+  private representation: (asset: MediaAsset) => "preview" | "original";
   constructor(
     client: NativeWeChatClient,
     maxBytes = 64 * 1024 * 1024,
     maxEntries = 128,
     persistent?: BrowserCache,
+    representation: (asset: MediaAsset) => "preview" | "original" = (asset) =>
+      asset.preview ? "preview" : "original",
   ) {
     this.client = client;
     this.maxBytes = maxBytes;
     this.maxEntries = maxEntries;
     this.persistent = persistent;
+    this.representation = representation;
   }
 
   peek(asset: MediaAsset): Preview | undefined {
@@ -65,8 +75,17 @@ export class MediaPreviewCache {
     ready: Promise<Preview>;
     release: () => void;
   } {
-    if (this.closed || !cachedVariant(asset))
-      throw new Error("Media preview is not available");
+    if (this.closed || !cachedVariant(asset)) {
+      // A rejected promise, not a synchronous throw: every caller awaits `ready`
+      // inside an effect and attaches `.catch` there, so a throw taken here
+      // escapes before any handler exists and leaves the card on its loading
+      // spinner forever. Reporting through `ready` lets the caller show an
+      // error state instead.
+      return {
+        ready: Promise.reject(new Error("Media preview is not available")),
+        release: () => {},
+      };
+    }
     const key = mediaPreviewIdentity(asset);
     let entry = this.entries.get(key);
     if (!entry) {
@@ -92,14 +111,14 @@ export class MediaPreviewCache {
               asset.accountId,
               asset.id,
               {
-                representation: asset.preview ? "preview" : "original",
+                representation: this.representation(asset),
                 maxBytes: NATIVE_MAX_SOURCE_BYTES,
                 signal: controller.signal,
               },
             );
             if (this.closed || this.entries.get(key) !== loading)
               throw new DOMException("Preview was discarded", "AbortError");
-            const blob = new Blob([new Uint8Array(content.bytes).buffer], {
+            const blob = new Blob([blobPart(content.bytes)], {
               type: content.contentType,
             });
             // Signed/temporary content URLs are deliberately not persisted.
@@ -148,6 +167,21 @@ export class MediaPreviewCache {
         this.trim();
       },
     };
+  }
+
+  /**
+   * Warm entries a person is about to look at, without showing a spinner.
+   *
+   * Only assets the hub already holds are requested, so opening a picker never
+   * starts a download nobody asked for. Failures are swallowed: a tile that
+   * misses the prefetch simply loads when it scrolls into view.
+   */
+  prefetch(assets: readonly (MediaAsset | undefined | null)[], limit = 12): void {
+    for (const asset of assets.slice(0, limit)) {
+      if (!asset || !cachedVariant(asset)) continue;
+      const lease = this.acquire(asset);
+      void lease.ready.then(lease.release, lease.release);
+    }
   }
 
   invalidateMessage(account: string, message: string): void {

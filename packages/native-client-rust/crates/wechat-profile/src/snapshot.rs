@@ -150,14 +150,38 @@ pub(crate) fn walk(root: &Path, out: &mut Vec<PathBuf>, depth: usize, max: usize
     let mut entries = fs::read_dir(root)?.collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
-        let m = fs::symlink_metadata(e.path())?;
+        let path = e.path();
+        // Ask the directory entry first. On Windows `file_type` comes from the
+        // attributes the directory listing already returned, so it costs no extra
+        // syscall; `symlink_metadata` does. The real profile holds ~4000 attachment
+        // files against 9 databases, and every one of those stats was paid on each
+        // read — 4.5ms of a 15ms `read()`.
+        let kind = e.file_type()?;
+        // A link used to fail the whole walk. Keep that rule, and decide it from
+        // the directory entry rather than a stat.
+        if kind.is_symlink() {
+            return Err(ProfileError::UnsupportedFile);
+        }
+        let directory = kind.is_dir();
+        let database = !directory && path.extension().is_some_and(|s| s == "db");
+        if !directory && !database {
+            // Neither a directory to enter nor a database to record: a regular
+            // attachment file, which is not part of the profile.
+            if !kind.is_file() {
+                return Err(ProfileError::UnsupportedFile);
+            }
+            continue;
+        }
+        // Only the paths that get used pay for a full stat, and it still enforces
+        // the link/special-file rule.
+        let m = fs::symlink_metadata(&path)?;
         if wechat_platform::is_link(&m) || (!m.is_file() && !m.is_dir()) {
             return Err(ProfileError::UnsupportedFile);
         }
-        if m.is_dir() {
-            walk(&e.path(), out, depth + 1, max)?;
-        } else if e.path().extension().is_some_and(|s| s == "db") {
-            out.push(e.path());
+        if directory {
+            walk(&path, out, depth + 1, max)?;
+        } else {
+            out.push(path);
             if out.len() > max {
                 return Err(ProfileError::ResourceLimit);
             }
@@ -668,4 +692,68 @@ pub fn keys_from_agent_cache(
         ));
     }
     Ok(keys)
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+
+    /// The walk records databases, enters directories, and ignores everything
+    /// else. The ignore branch decides from the directory entry; a change there
+    /// could silently drop a database, so this pins the full set it returns.
+    #[test]
+    fn walk_finds_databases_through_nested_directories_and_ignores_others() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("db_storage/message")).unwrap();
+        fs::create_dir_all(root.join("db_storage/contact")).unwrap();
+        fs::create_dir_all(root.join("db_storage/msg/attach")).unwrap();
+        for path in [
+            "db_storage/message/message_0.db",
+            "db_storage/message/message_0.db-wal",
+            "db_storage/contact/contact.db",
+            "db_storage/msg/attach/picture.jpg",
+            "db_storage/msg/attach/voice.silk",
+            "db_storage/notes.txt",
+        ] {
+            fs::write(root.join(path), b"x").unwrap();
+        }
+
+        let mut files = Vec::new();
+        walk(&root.join("db_storage"), &mut files, 0, 4096).unwrap();
+        let mut found: Vec<String> = files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(root.join("db_storage"))
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        found.sort();
+        // Only `.db` entries, in a stable order: the `-wal` sidecar and the
+        // attachment files are not databases.
+        assert_eq!(
+            found,
+            vec!["contact/contact.db".to_string(), "message/message_0.db".to_string()]
+        );
+    }
+
+    /// A symlink is still rejected, decided from the directory entry now rather
+    /// than a stat.
+    #[cfg(unix)]
+    #[test]
+    fn walk_rejects_a_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("db_storage");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("real.db"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("real.db"), root.join("link.db")).unwrap();
+
+        let mut files = Vec::new();
+        assert!(matches!(
+            walk(&root, &mut files, 0, 4096),
+            Err(ProfileError::UnsupportedFile)
+        ));
+    }
 }

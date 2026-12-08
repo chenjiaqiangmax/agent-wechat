@@ -55,6 +55,41 @@ const decimal = (value: string): string => {
   if (typeof value !== "string" || !/^\d+$/.test(value)) throw new Error("Native cursors must be decimal strings");
   return value;
 };
+/** A scheduled group message. One task = one schedule, one text, one target list. */
+export type NativeBroadcastTask = {
+  id: string;
+  enabled: boolean;
+  scheduleKind: "daily" | "weekly";
+  /** `HH:MM` in the account's local time. */
+  timeOfDay: string;
+  /** ISO weekdays (1=Monday .. 7=Sunday); empty for daily tasks. */
+  weekdays: string;
+  text: string;
+  attachment: { kind: string; sourceId: string; name: string; size: number } | null;
+  targets: string[];
+  createdAt: string;
+  updatedAt: string;
+  lastRunAt: number | null;
+  nextRunAt: number | null;
+  lastResult: NativeBroadcastResult | null;
+};
+/** What a client sends; the server owns the id and timestamps. */
+export type NativeBroadcastTaskInput = Omit<
+  NativeBroadcastTask,
+  "id" | "createdAt" | "updatedAt" | "lastRunAt" | "nextRunAt" | "lastResult"
+>;
+export type NativeBroadcastTargetResult = {
+  threadId: string;
+  ok: boolean;
+  reason?: string | null;
+};
+export type NativeBroadcastResult = {
+  at: number;
+  /** The slot this run belonged to, in unix seconds. */
+  scheduledAt: number;
+  results: NativeBroadcastTargetResult[];
+};
+
 export class NativeWeChatClient {
   private mediaBatchSupported = true;
   readonly baseUrl: URL;
@@ -176,6 +211,23 @@ export class NativeWeChatClient {
   forgetCredentials(accountId: string, idempotencyKey: string, confirm: true): Promise<NativeOperation> {
     if (confirm !== true || !idempotencyKey || /[\r\n]/.test(idempotencyKey)) throw new Error("Explicit confirmation and an idempotency key are required");
     return this.request(`v1/accounts/${id(accountId)}/forget-credentials`, { method: "POST", headers: { "Idempotency-Key": idempotencyKey }, body: JSON.stringify({ confirm: true }) });
+  }
+  /** Scheduled group messages for one account. Every task carries its own schedule. */
+  broadcastTasks(accountId: string, signal?: AbortSignal): Promise<{ items: NativeBroadcastTask[] }> {
+    return this.request(`v1/accounts/${id(accountId)}/broadcast-tasks`, { signal });
+  }
+  createBroadcastTask(accountId: string, task: NativeBroadcastTaskInput, signal?: AbortSignal): Promise<NativeBroadcastTask> {
+    return this.request(`v1/accounts/${id(accountId)}/broadcast-tasks`, { method: "POST", body: JSON.stringify(task), signal });
+  }
+  updateBroadcastTask(accountId: string, taskId: string, task: NativeBroadcastTaskInput, signal?: AbortSignal): Promise<NativeBroadcastTask> {
+    return this.request(`v1/accounts/${id(accountId)}/broadcast-tasks/${id(taskId)}`, { method: "PATCH", body: JSON.stringify(task), signal });
+  }
+  removeBroadcastTask(accountId: string, taskId: string, signal?: AbortSignal): Promise<{ removed: boolean }> {
+    return this.request(`v1/accounts/${id(accountId)}/broadcast-tasks/${id(taskId)}`, { method: "DELETE", signal });
+  }
+  /** Send a task now without changing when it next runs. */
+  runBroadcastTask(accountId: string, taskId: string, signal?: AbortSignal): Promise<{ results: NativeBroadcastTargetResult[] }> {
+    return this.request(`v1/accounts/${id(accountId)}/broadcast-tasks/${id(taskId)}/run`, { method: "POST", body: "{}", signal });
   }
   threads(accountId: string, options?: string | NativeListOptions): Promise<NativePage<NativeThread>> { return this.request(`v1/accounts/${id(accountId)}/threads${listQuery(options)}`); }
   contacts(accountId: string, options?: string | NativeContactListOptions, signal?: AbortSignal): Promise<NativePage<NativeContact>> { return this.request(`v1/accounts/${id(accountId)}/contacts${listQuery(options)}`, { signal }); }

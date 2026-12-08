@@ -19,8 +19,13 @@ impl Core {
             .filter(|r| r["deleted"] != true)
             .filter_map(|r| r["id"].as_str().map(str::to_owned))
             .collect();
+        let t_muted = std::time::Instant::now();
         let muted = reader.thread_muted(&ids).unwrap_or_default();
+        self.perf.cat_sum_muted_ms.fetch_add(t_muted.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t_pinned = std::time::Instant::now();
         let pinned = reader.thread_pinned(&ids).unwrap_or_default();
+        self.perf.cat_sum_pinned_ms.fetch_add(t_pinned.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t_runtime = std::time::Instant::now();
         let unresolved = self.store.runtime_keys(
             account,
             &ids.iter()
@@ -32,6 +37,8 @@ impl Core {
                 })
                 .collect::<Vec<_>>(),
         )?;
+        self.perf.cat_sum_runtime_ms.fetch_add(t_runtime.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t_latest = std::time::Instant::now();
         let mut latest = reader.latest_messages(&ids, own).ok().and_then(|messages| {
             let (ids, messages): (Vec<_>, Vec<_>) = messages.into_iter().unzip();
             let senders: Vec<_> = messages
@@ -46,13 +53,27 @@ impl Core {
                         .collect::<std::collections::BTreeMap<_, _>>()
                 })
         });
+        self.perf.cat_sum_latest_ms.fetch_add(t_latest.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
         let rooms: Vec<_> = ids
             .iter()
             .filter(|id| id.ends_with("@chatroom"))
             .cloned()
             .collect();
+        let t_avatar = std::time::Instant::now();
         let mut avatar_members = reader.group_avatar_members(&rooms).unwrap_or_default();
-        let labels = reader.labels().unwrap_or_default();
+        self.perf.cat_sum_avatar_ms.fetch_add(t_avatar.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t_labels = std::time::Instant::now();
+        let hit_before = wechat_profile::LABELS_HIT.load(std::sync::atomic::Ordering::Relaxed);
+        let scan_before = wechat_profile::LABELS_SCAN.load(std::sync::atomic::Ordering::Relaxed);
+        // Load the map once; the rows below look up a bounded number of senders.
+        // Copying the whole map out — what `labels()` does — cost 16ms per page on
+        // the real profile with the scan already cached.
+        let _ = reader.ensure_labels();
+        self.perf.cat_sum_labels_ms.fetch_add(t_labels.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        let dhit = wechat_profile::LABELS_HIT.load(std::sync::atomic::Ordering::Relaxed) - hit_before;
+        let dscan = wechat_profile::LABELS_SCAN.load(std::sync::atomic::Ordering::Relaxed) - scan_before;
+        self.perf.cat_labels_hit.fetch_add(dhit, std::sync::atomic::Ordering::Relaxed);
+        self.perf.cat_labels_scan.fetch_add(dscan, std::sync::atomic::Ordering::Relaxed);
         for row in rows.iter_mut().filter(|r| r["deleted"] != true) {
             let Some(id) = row["id"].as_str().map(str::to_owned) else {
                 continue;
@@ -82,7 +103,7 @@ impl Core {
                             .iter()
                             .find(|m| m.username == sender)
                             .map(|m| m.label.clone())
-                            .or_else(|| labels.get(sender).cloned())
+                            .or_else(|| reader.label_of(sender))
                     });
                     match message {
                         Ok(message) => message_summary(&message, sender_name.as_deref()),

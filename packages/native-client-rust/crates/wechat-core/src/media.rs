@@ -492,6 +492,15 @@ fn public_job(account: &str, row: &MediaJobRecord) -> MediaJob {
         updated_at: row.updated_at.clone(),
     }
 }
+/// A decoded chat-image preview, kept so a scroll back does not re-decode
+/// the whole original.
+#[derive(Clone)]
+pub(crate) struct CachedPreview {
+    pub bytes: std::sync::Arc<Vec<u8>>,
+    pub content_type: String,
+    pub sha256: String,
+}
+
 impl Core {
     pub fn upload_source(
         &self,
@@ -707,12 +716,37 @@ impl Core {
             source_sha256: None,
         })
     }
+    /// Serve a chat image's preview.
+    ///
+    /// The preview for one (source, preview) digest pair is deterministic, so a
+    /// decoded copy is kept in `PreviewBytesCache`: without it every scroll back
+    /// over a picture re-read the whole original, re-hashed it and re-decoded the
+    /// preview, and any encoder drift also wrote the asset back while holding the
+    /// account gate.  A miss still takes the full path below, which re-derives
+    /// and verifies the preview, so a changed `preview.sha256` invalidates the
+    /// entry by key rather than needing eviction.
     pub fn media_preview_content(&self, account: &str, id: &str) -> Result<MediaContent> {
-        // The preview is decoded from the verified source each time; no copy of
-        // it is stored.
-        let original = self.media_content(account, id)?;
         let asset = self.media_asset(account, id)?;
-        let preview = asset.preview.context("media_preview_unavailable")?;
+        let preview = asset.preview.clone().context("media_preview_unavailable")?;
+        let cache_key = format!(
+            "{}:{}:{}:{}:{}",
+            account.len(),
+            account,
+            id,
+            preview.source_sha256,
+            preview.sha256
+        );
+        if let Some(hit) = self.shared.preview_bytes.lookup(&cache_key) {
+            ensure!(hit.sha256 == preview.sha256, "media_integrity_failed");
+            return Ok(MediaContent {
+                sha256: hit.sha256,
+                bytes: (*hit.bytes).clone(),
+                content_type: hit.content_type,
+                filename: Some(preview.filename),
+                source_sha256: Some(preview.source_sha256),
+            });
+        }
+        let original = self.media_content(account, id)?;
         ensure!(
             preview.source_sha256 == original.sha256,
             "media_integrity_failed"
@@ -740,10 +774,21 @@ impl Core {
                 .save_media_asset(account, id, &serde_json::to_value(&described)?, None)?;
         }
         self.media_asset(account, id)?;
+        let content_type = decoded.inspection.content_type;
+        let bytes = std::sync::Arc::new(decoded.bytes);
+        self.shared.preview_bytes.remember(
+            cache_key,
+            CachedPreview {
+                bytes: bytes.clone(),
+                content_type: content_type.clone(),
+                sha256: sha256.clone(),
+            },
+            |preview| preview.bytes.len(),
+        );
         Ok(MediaContent {
             sha256,
-            bytes: decoded.bytes,
-            content_type: decoded.inspection.content_type,
+            bytes: (*bytes).clone(),
+            content_type,
             filename: Some(preview.filename),
             source_sha256: Some(original.sha256),
         })

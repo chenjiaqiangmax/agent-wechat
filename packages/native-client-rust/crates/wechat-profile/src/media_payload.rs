@@ -227,10 +227,14 @@ impl ProfileReader {
             {
                 return Err(ProfileError::InvalidMetadata);
             }
-            let relative = Path::new(directory).join(month).join(name);
+            // The lookup builds `directory/month/name` with forward slashes.
+            // `open_cache` validates the text form, and `Path::to_str` on Windows
+            // renders the separators as backslashes, which that check refuses.
+            // Keep the profile-relative form as text so both platforms agree.
+            let relative = format!("{directory}/{month}/{name}");
             let (mut file, before, path) = match open_cache(
                 &self.snapshot.location.root,
-                &relative,
+                Path::new(&relative),
                 hardlink_limit(kind),
             ) {
                 Ok(opened) => opened,

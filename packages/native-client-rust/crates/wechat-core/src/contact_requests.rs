@@ -253,9 +253,37 @@ impl Core {
         {
             return Ok(());
         }
+        let __t_pre = std::time::Instant::now();
         let overflow = self.store.contact_privacy_guard_overflow(account, None)?;
         let pending = self.pending_contact_privacy_targets(account, reader)?;
         let remark_pending = self.remark_refresh_pending_set(account)?;
+        self.perf
+            .cat_sidecar_calls
+            .fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+        self.perf.cat_sidecar_ms.fetch_add(
+            __t_pre.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // `contact` has no index on username, so resolving these one by one
+        // costs one full scan per friend. Resolve the whole page in one pass
+        // and keep the per-row decision below unchanged.
+        let wanted: Vec<String> = contacts
+            .iter()
+            .filter(|item| item["relation"] == "friend")
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect();
+        let resolved = reader.contacts_by_usernames(&wanted)?;
+        // Privacy resolution lives in the control sidecar; reading it per row took
+        // that table's locks once per friend. Resolve the whole page in one read.
+        let __t_sidecar = std::time::Instant::now();
+        let unresolved = self.contact_privacy_unresolved_set(account, &wanted)?;
+        self.perf
+            .cat_sidecar_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.perf.cat_sidecar_ms.fetch_add(
+            __t_sidecar.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         for item in contacts
             .iter_mut()
             .filter(|item| item["relation"] == "friend")
@@ -274,12 +302,17 @@ impl Core {
                 item["privacyUnavailable"] = json!("profile_identity_unavailable");
                 continue;
             };
-            let contact = reader.contact(id)?;
-            if ordinary_privacy_contact(&contact, own).is_err() {
+            // A name the snapshot does not carry behaves like the single-row
+            // lookup's `NotCached`: privacy is reported as unresolvable.
+            let Some(contact) = resolved.get(id) else {
+                item["privacyUnavailable"] = json!("contact_flags_unresolved");
+                continue;
+            };
+            if ordinary_privacy_contact(contact, own).is_err() {
                 item["privacyUnavailable"] = json!("ordinary_contact_required");
                 continue;
             }
-            if !self.contact_privacy_resolved(account, id)? {
+            if unresolved.contains(id) {
                 item["privacyUnavailable"] = json!("contact_privacy_unresolved");
                 continue;
             }
@@ -1469,9 +1502,11 @@ impl Core {
         origin: &str,
     ) -> Result<bool> {
         let own = self.account_state(account)?.own_username.clone();
-        if username.ends_with("@chatroom") {
-            return Ok(false);
-        }
+        // A group removal is the same write as a contact removal: clear the
+        // address-book bit, retype the row, and mark the membership settled.
+        // Returning early here left every group deletion unapplied, and
+        // `unsupported_existing_contact_deletion` is deliberately not a
+        // skippable reason, so the batch that carried it never finished.
         if username == own || matches!(username, "filehelper" | "weixin") {
             self.store.put_runtime(account, receipt, b"1")?;
             return Ok(true);
@@ -1497,6 +1532,19 @@ impl Core {
                     super::contact_classification::deleted_contact_local_type(username).to_string(),
                 ),
             );
+            // A group also carries its membership in `is_in_chat_room`: leaving
+            // is exactly the transition away from 1. `apply_contact_projection`
+            // treats the column like any other, so it has to be supplied here —
+            // `local_type == 2 && is_in_chat_room == 1` is what the profile
+            // reader takes to mean "still a joined group".
+            if username.ends_with("@chatroom") {
+                fields.insert(
+                    "is_in_chat_room".into(),
+                    wechat_profile::SqlValue::Integer(
+                        super::contact_classification::LEFT_ROOM_IS_IN_CHAT_ROOM.to_string(),
+                    ),
+                );
+            }
             let (location, keys) = self.profile_location_keys(account)?;
             wechat_profile::apply_contact_patch(
                 &location,

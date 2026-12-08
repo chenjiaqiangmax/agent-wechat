@@ -356,9 +356,13 @@ impl ProfileReader {
             {
                 return Err(ProfileError::InvalidMetadata);
             }
+            // `read_cache` validates the relative path as text and refuses
+            // backslashes; on Windows `Path::join` produces them. Keep the
+            // profile-relative form as text so both platforms agree.
+            let relative = format!("{directory}/{month}/{name}");
             let bytes = match read_cache(
                 &self.snapshot.location.root,
-                &Path::new(directory).join(month).join(name),
+                Path::new(&relative),
                 hardlink_limit(kind),
             ) {
                 Ok(b) => b,
@@ -1677,6 +1681,62 @@ fn publish_plain_hardlink(
 /// Register an ordinary subtype6 attachment's verified bytes, resource row,
 /// filename pair and native hardlink. A new collision-bounded local name is an
 /// explicit allocation policy; an existing resource filename is retained.
+/// Record `bytes` as a file attachment the official profile already holds, for
+/// tests that need `verified_hardlink_file` to answer.
+///
+/// Real callers reach this state through [`cache_file_projection`], which needs a
+/// live message binding. Tests have no inbound message to bind, so this writes
+/// the row and the file directly — through the same cipher setup the reader uses,
+/// which is the part that cannot be reproduced from outside this crate.
+///
+/// Not part of the public surface: callers outside this crate must not use it to
+/// fabricate profile contents, and it is compiled only to keep that possible.
+#[doc(hidden)]
+pub fn seed_cached_file_for_test(
+    location: &ProfileLocation,
+    keys: &KeyFile,
+    name: &str,
+    bytes: &[u8],
+    month: &str,
+) -> Result<()> {
+    use md5::{Digest, Md5};
+    if !valid_component(name) || !valid_component(month) || month.len() != 7 || month.as_bytes()[4] != b'-' {
+        return Err(ProfileError::InvalidMetadata);
+    }
+    let relative = find_database(location, "hardlink.db")?;
+    // `find_database` returns the path relative to the storage directory, so the
+    // same directory has to be the one this path is rebuilt from.
+    let mut path = location.storage.clone();
+    for part in relative.split('/') {
+        path.push(part);
+    }
+    let key = keys.databases.get(&relative).ok_or(ProfileError::InvalidKeysFile)?;
+    if !path.is_file() {
+        // A missing database would be created empty by `Connection::open`, and
+        // the cipher check would then fail on the new file rather than report
+        // the real problem: the fixture never initialised this profile.
+        return Err(ProfileError::InvalidProfile);
+    }
+    let c = rusqlite::Connection::open(&path)?;
+    crate::snapshot::configure_cipher(&c, &key.raw_page_key, &relative)?;
+
+    let directory = std::path::Path::new(location.root()).join("msg/file").join(month);
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(directory.join(name), bytes)?;
+
+    let md5 = format!("{:x}", Md5::digest(bytes));
+    let hash = hardlink_md5_hash(&md5)?;
+    let tx = c.unchecked_transaction()?;
+    let dir1 = map_id(&tx, "dir2id", "username", month)?;
+    tx.execute(
+        "INSERT INTO file_hardlink_info_v4(md5_hash,md5,type,file_name,file_size,modify_time,dir1,dir2)\
+         VALUES(?1,?2,0,?3,?4,0,?5,0)",
+        rusqlite::params![hash as i64, md5, name, bytes.len() as i64, dir1],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn cache_file_projection(
     location: &ProfileLocation,
     keys: &KeyFile,

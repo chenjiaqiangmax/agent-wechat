@@ -4,6 +4,7 @@
 # Format: ITEM | ATTRIBUTES | DESCRIPTION
 route /servers | - | Saved hubs in the desktop app, or the hub picker in a browser.
 route /{server}/accounts | params server | The accounts on a hub, where you sign in, add or manage one.
+route /{server}/{account}/broadcast | params server, account | Scheduled group messages: daily or weekly tasks with their own text and groups.
 route /{server}/{account}/chats | params server, account | The chat list of an account.
 route /{server}/{account}/chats/{thread} | params server, account, thread | One conversation.
 route /{server}/{account}/chats/{thread}/info | params server, account, thread | Conversation details, including group settings for a group chat.
