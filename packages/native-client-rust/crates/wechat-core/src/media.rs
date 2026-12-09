@@ -3127,6 +3127,7 @@ pub(crate) fn classify_error(error: &anyhow::Error) -> String {
             "sticker_preparation_expired",
             "sticker_adjustment_required",
             "sticker_input_unsupported",
+            "unsupported_sticker_send_format",
             "sticker_output_size_limit",
             "sticker_decoded_size_limit",
             "sticker_frame_limit",

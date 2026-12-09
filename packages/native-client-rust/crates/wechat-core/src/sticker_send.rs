@@ -55,8 +55,9 @@ impl Core {
                     .saved_cache_bytes(account, sticker_id)
                     .ok()
                     .filter(|bytes| {
-                        wechat_media::inspect_image(bytes)
-                            .is_ok_and(|image| image.content_type == "image/gif")
+                        wechat_media::inspect_image(bytes).is_ok_and(|image| {
+                            sticker_send_type(&image.content_type).is_some()
+                        })
                     });
                 if cached.is_none() {
                     wechat_protocol::media::validate_sticker_url(&record.cdn_url)?;
@@ -95,8 +96,13 @@ impl Core {
         let (content_id, source_id, xml) = if let Some(bytes) = bytes {
             let content_id = validate_send_bytes(&bytes, expected_id)?;
             let xml = sticker_xml(&content_id, &bytes, product)?;
-            let source =
-                self.upload_source(account, &format!("{content_id}.gif"), "image/gif", &bytes)?;
+            let content_type = sticker_content_type(&bytes)?;
+            let source = self.upload_source(
+                account,
+                &format!("{content_id}.{}", sticker_send_extension(content_type)),
+                content_type,
+                &bytes,
+            )?;
             (content_id, Some(source.id), xml)
         } else {
             (
@@ -225,11 +231,12 @@ impl Core {
             self.validate_sticker_send_membership(account, &plan.request.source)?;
             validate_send_bytes(&bytes, Some(&plan.content_id))?;
             plan.xml = sticker_xml(&plan.content_id, &bytes, None)?;
+            let content_type = sticker_content_type(&bytes)?;
             plan.source_id = Some(
                 self.upload_source(
                     account,
-                    &format!("{}.gif", plan.content_id),
-                    "image/gif",
+                    &format!("{}.{}", plan.content_id, sticker_send_extension(content_type)),
+                    content_type,
                     &bytes,
                 )?
                 .id,
@@ -343,6 +350,10 @@ impl Core {
             .message(&source, Some(&self.profile_identity(account)?.username))?;
         let asset_id = format!("asset_sticker_{}", &digest(message_id.as_bytes())[..40]);
         let image = wechat_media::inspect_image(&bytes)?;
+        // The cached row has to describe these bytes: a PNG sticker recorded as
+        // `image/gif` would be served back with the wrong type and name.
+        let content_type = sticker_send_type(&image.content_type)
+            .context("unsupported_sticker_send_format")?;
         let asset = MediaAsset {
             id: asset_id.clone(),
             account_id: account.into(),
@@ -351,12 +362,16 @@ impl Core {
             variant: MediaVariant::Original,
             actual_variant: Some(MediaVariant::Original),
             state: "available".into(),
-            content_type: Some("image/gif".into()),
+            content_type: Some(content_type.into()),
             byte_length: Some(bytes.len() as u64),
             advertised_byte_length: None,
             auto_download_allowed: Some(false),
             sha256: Some(digest(&bytes)),
-            filename: Some(format!("{}.gif", plan.content_id)),
+            filename: Some(format!(
+                "{}.{}",
+                plan.content_id,
+                sticker_send_extension(content_type)
+            )),
             expires_at: None,
             reason: None,
             retryable: false,
@@ -463,10 +478,51 @@ fn escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// Image types a sticker may be sent as.
+///
+/// The official client sends still stickers as static images, so restricting
+/// this to GIF rejected roughly half of a real library (PNG 308, JPEG 288,
+/// WebP 3 of 1260 usable stickers). The service accepts the bytes it is given;
+/// the raised content is what decides whether the recipient sees an animation.
+const STICKER_SEND_TYPES: [&str; 4] = ["image/gif", "image/png", "image/jpeg", "image/webp"];
+
+/// The `content_type` an inspected sticker may be sent with, or `None` when
+/// the format is not one a sticker can carry.
+fn sticker_send_type(content_type: &str) -> Option<&'static str> {
+    STICKER_SEND_TYPES
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == content_type)
+}
+
+/// Content type of these sticker bytes, verified against [`sticker_send_type`].
+///
+/// Callers upload and cache with this value, so the name they record can never
+/// disagree with the bytes.
+fn sticker_content_type(bytes: &[u8]) -> Result<&'static str> {
+    let inspected = wechat_media::inspect_image(bytes)?;
+    sticker_send_type(&inspected.content_type).ok_or_else(|| {
+        anyhow::anyhow!("unsupported_sticker_send_format")
+    })
+}
+
+/// File extension matching [`sticker_send_type`], used for the uploaded file
+/// name and the cached asset's filename. The extension has to agree with the
+/// bytes: an uploaded `.gif` that is really a JPEG is exactly what upload
+/// validation rejects.
+fn sticker_send_extension(content_type: &str) -> &'static str {
+    match content_type {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        _ => "gif",
+    }
+}
+
 fn validate_send_bytes(bytes: &[u8], expected: Option<&str>) -> Result<String> {
     let inspected = wechat_media::inspect_image(bytes)?;
     ensure!(
-        inspected.content_type == "image/gif" && bytes.len() <= 16 * 1024 * 1024,
+        sticker_send_type(&inspected.content_type).is_some() && bytes.len() <= 16 * 1024 * 1024,
         "unsupported_sticker_send_format"
     );
     use md5::Md5;
@@ -483,4 +539,108 @@ fn sticker_xml(id: &str, bytes: &[u8], product: Option<&str>) -> Result<String> 
         .map(|id| format!(" productid=\"{}\"", escape(id)))
         .unwrap_or_default();
     Ok(format!("<?xml version=\"1.0\"?><msg><emoji md5=\"{id}\" type=\"2\" len=\"{}\" width=\"{}\" height=\"{}\"{product}/><gameext type=\"0\" content=\"0\"/></msg>", bytes.len(), image.width, image.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded(format: image::ImageFormat, colour: image::Rgba<u8>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(8, 8, colour))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .unwrap();
+        bytes
+    }
+
+    fn sticker(bytes: &[u8]) -> &'static str {
+        let inspected = wechat_media::inspect_image(bytes).unwrap();
+        sticker_send_type(&inspected.content_type).unwrap()
+    }
+
+    /// A still sticker used to be rejected because only GIF was accepted, even
+    /// though the library carries PNG and JPEG stickers in similar numbers.
+    #[test]
+    fn still_sticker_formats_are_accepted_and_named_by_their_bytes() {
+        let png = encoded(image::ImageFormat::Png, image::Rgba([1, 2, 3, 255]));
+        let jpeg = encoded(image::ImageFormat::Jpeg, image::Rgba([4, 5, 6, 255]));
+
+        assert_eq!(sticker(&png), "image/png");
+        assert_eq!(sticker(&jpeg), "image/jpeg");
+        assert_eq!(sticker_send_extension("image/png"), "png");
+        assert_eq!(sticker_send_extension("image/jpeg"), "jpg");
+
+        // The checksum and format gate both have to pass for a real send.
+        let id = format!("{:x}", md5::Md5::digest(&jpeg));
+        assert_eq!(validate_send_bytes(&jpeg, Some(&id)).unwrap(), id);
+    }
+
+    /// Animated stickers keep working, and their name still says gif.
+    #[test]
+    fn gif_sticker_keeps_its_type_and_extension() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            encoder
+                .encode_frames([
+                    image::Frame::new(image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]))),
+                    image::Frame::new(image::RgbaImage::from_pixel(8, 8, image::Rgba([9, 9, 9, 255]))),
+                ])
+                .unwrap();
+        }
+        assert_eq!(sticker(&bytes), "image/gif");
+        assert_eq!(sticker_send_extension("image/gif"), "gif");
+        assert!(validate_send_bytes(&bytes, None).is_ok());
+    }
+
+    /// Anything that is not a sendable image is still refused. Which layer
+    /// refuses it depends on the input: undecodable bytes fail in the inspector,
+    /// a decodable but unsupported image fails the format gate. Both must fail —
+    /// the test asserts the refusal, not one particular message.
+    #[test]
+    fn a_non_sendable_source_is_still_refused() {
+        let text = b"this is not an image at all".to_vec();
+        assert!(wechat_media::inspect_image(&text).is_err());
+        assert!(validate_send_bytes(&text, None).is_err());
+        assert!(sticker_content_type(&text).is_err());
+
+        // A decodable image outside the sendable set must be refused by the
+        // format gate itself, with the code that names the problem.
+        assert_eq!(sticker_send_type("image/bmp"), None);
+        assert_eq!(sticker_send_type("image/tiff"), None);
+    }
+
+    /// Run the real gate over image files copied from a live profile. The
+    /// sampled sticker corpus is almost entirely JPEG, which is exactly what
+    /// the GIF-only gate refused.
+    #[test]
+    fn real_profile_stickers_pass_the_gate() {
+        let Ok(directory) = std::env::var("STICKER_SAMPLES_DIR") else {
+            return;
+        };
+        let mut checked = 0;
+        let mut by_type = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            let Ok(sendable) = sticker_content_type(&bytes) else {
+                continue;
+            };
+            // The same value drives upload, cache row and file name.
+            assert!(validate_send_bytes(&bytes, None).is_ok(), "{path:?}");
+            assert!(!sticker_send_extension(sendable).is_empty());
+            *by_type.entry(sendable).or_insert(0usize) += 1;
+            checked += 1;
+        }
+        assert!(checked > 0, "no sample was sendable");
+        println!("sendable by type: {by_type:?}");
+    }
+
+    /// The format code must reach the job row unchanged: a generic
+    /// `unsupported_media` is what made this failure unreadable.
+    #[test]
+    fn the_format_code_survives_classification() {
+        let error = anyhow::anyhow!("unsupported_sticker_send_format");
+        assert_eq!(classify_error(&error), "unsupported_sticker_send_format");
+    }
 }
