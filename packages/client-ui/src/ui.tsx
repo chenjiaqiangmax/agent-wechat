@@ -62,6 +62,9 @@ const icons: Record<string, string> = {
   server: "M3 3h18v7H3zM3 14h18v7H3zM7 6h.01M7 17h.01",
   help: "M12 17h.01M9 9a3 3 0 1 1 4 3v2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
   clock: "M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
+  // A channel that answers on its own behalf, not the app's own chat icon.
+  sparkles:
+    "m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3ZM18 15l.9 2.1L21 18l-2.1.9L18 21l-.9-2.1L15 18l2.1-.9L18 15Z",
 };
 
 export function Icon({ name }: { name: string }) {

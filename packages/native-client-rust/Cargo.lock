@@ -3317,6 +3317,7 @@ dependencies = [
  "libc",
  "md-5",
  "openssl",
+ "reqwest",
  "roxmltree",
  "rusqlite",
  "schemars",

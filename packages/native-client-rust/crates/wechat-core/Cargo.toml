@@ -30,6 +30,9 @@ md-5 = "0.10"
 base64.workspace = true
 openssl.workspace = true
 roxmltree = "0.21"
+# The CowAgent channel is an HTTP client; TLS comes from rustls like the other
+# crates that talk to an external service, so no system OpenSSL is involved.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 libc.workspace = true

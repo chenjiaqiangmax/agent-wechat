@@ -536,6 +536,24 @@ impl Store {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+    /// Where one consumer stopped. A consumer that has never acknowledged
+    /// starts before the oldest retained event, so `events()` reports
+    /// `event_cursor_expired` and the caller resynchronises to the tail.
+    pub fn consumer_cursor(&self, id: &str, consumer: &str) -> Result<Option<i64>> {
+        if consumer.is_empty() || consumer.len() > 128 {
+            bail!("invalid consumer acknowledgement");
+        }
+        self.control(id, |db| {
+            use rusqlite::OptionalExtension;
+            Ok(db
+                .query_row(
+                    "SELECT sequence FROM consumer_offsets WHERE consumer_id=?1",
+                    [consumer],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?)
+        })
+    }
     pub fn acknowledge(&self, id: &str, consumer: &str, cursor: i64) -> Result<()> {
         self.control(id,|db|{
         if consumer.is_empty() || consumer.len()>128 || cursor<0 {bail!("invalid consumer acknowledgement");}

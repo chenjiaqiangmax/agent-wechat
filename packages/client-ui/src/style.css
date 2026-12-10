@@ -1531,6 +1531,179 @@ h1 {
 /* Scheduled group messages. Its own screen: a table of tasks and one editor
    dialog, deliberately outside the settings modal so a task never shares a
    field with a global preference. */
+.cowagent-grid {
+  display: grid;
+  gap: 14px;
+  max-width: 720px;
+  margin-bottom: 16px;
+}
+.cowagent-field {
+  display: grid;
+  gap: 6px;
+}
+.cowagent-field > span {
+  font-weight: 600;
+  font-size: 13px;
+}
+.cowagent-field input[type="text"],
+.cowagent-field input[type="password"] {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.cowagent-field em {
+  color: var(--muted);
+  font-size: 12px;
+  font-style: normal;
+}
+.cowagent-key {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.cowagent-key input {
+  flex: 1;
+}
+.cowagent-key button.danger {
+  color: var(--danger, #c0392b);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  padding: 7px 12px;
+  cursor: pointer;
+}
+.cowagent-missing {
+  max-width: 720px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2, var(--surface));
+  font-size: 13px;
+  color: var(--muted);
+}
+.cowagent-missing strong {
+  color: var(--text);
+}
+.cowagent-section {
+  margin: 22px 0 4px;
+  font-size: 15px;
+}
+.cowagent-picked {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 32px;
+  align-items: center;
+}
+.cowagent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 13px;
+  max-width: 100%;
+}
+.cowagent-chip.group {
+  border-color: var(--accent, #2d6cdf);
+}
+.cowagent-chip b {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.cowagent-chip code {
+  color: var(--muted);
+  font-size: 11px;
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cowagent-chip button {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 4px;
+}
+.cowagent-add {
+  display: flex;
+  gap: 8px;
+  margin: 14px 0 10px;
+  max-width: 900px;
+}
+.cowagent-add input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.cowagent-add button {
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+.cowagent-add button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.cowagent-candidates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.cowagent-candidate {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  max-width: 100%;
+}
+.cowagent-candidate:hover {
+  border-color: var(--accent, #2d6cdf);
+}
+.cowagent-candidate.group {
+  background: color-mix(in srgb, var(--accent, #2d6cdf) 8%, var(--surface));
+}
+.cowagent-candidate b {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.cowagent-candidate code {
+  color: var(--muted);
+  font-size: 11px;
+  max-width: 20ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .broadcast-page {
   flex: 1;
   min-width: 0;
@@ -1764,4 +1937,152 @@ h1 {
   gap: 8px;
   padding: 12px 16px;
   border-top: 1px solid var(--line);
+}
+
+/* The log tab: one row per call, opening into the full request and answer. */
+.cowagent-log-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 16px 0;
+}
+.cowagent-calls {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.cowagent-call {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.cowagent-call.failed {
+  border-color: var(--danger, #c0392b);
+}
+.cowagent-call-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  text-align: left;
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+}
+.cowagent-call-head .when {
+  color: var(--muted);
+  font-size: 13px;
+}
+.cowagent-call-head .badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--line);
+}
+.cowagent-call-head .badge.ok {
+  color: #1e7a45;
+  border-color: #1e7a45;
+}
+.cowagent-call-head .badge.failed {
+  color: var(--danger, #c0392b);
+  border-color: var(--danger, #c0392b);
+}
+.cowagent-call-head .badge.source {
+  color: var(--muted);
+}
+.cowagent-call-head .ms {
+  font-size: 12px;
+  color: var(--muted);
+}
+.cowagent-call-head .thread {
+  font-size: 11px;
+  color: var(--muted);
+  max-width: 30ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cowagent-call-head .chevron {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--accent, #2d6cdf);
+}
+.cowagent-call-body {
+  padding: 0 12px 12px;
+  display: grid;
+  gap: 10px;
+}
+.cowagent-call-body .field {
+  display: grid;
+  gap: 4px;
+}
+.cowagent-call-body b {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 600;
+}
+/* A long reply or a stack-trace error stays inside its row and scrolls. */
+.cowagent-call-body pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--bg, rgba(127,127,127,0.08));
+  border-radius: 6px;
+  font-size: 12px;
+}
+.cowagent-call-body .field.error pre {
+  color: var(--danger, #c0392b);
+}
+.cowagent-more {
+  margin-top: 12px;
+}
+/* The test button and what it last answered. */
+.cowagent-test {
+  display: grid;
+  gap: 8px;
+  margin: 16px 0;
+}
+.cowagent-test em {
+  color: var(--muted);
+  font-size: 12px;
+  font-style: normal;
+}
+.cowagent-test-result {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.cowagent-test-result.ok {
+  border-color: #1e7a45;
+}
+.cowagent-test-result.failed {
+  border-color: var(--danger, #c0392b);
+}
+.cowagent-test-result strong {
+  font-size: 13px;
+}
+.cowagent-test-result pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--bg, rgba(127,127,127,0.08));
+  border-radius: 6px;
+  font-size: 12px;
+}
+.cowagent-test-result pre.error {
+  color: var(--danger, #c0392b);
 }

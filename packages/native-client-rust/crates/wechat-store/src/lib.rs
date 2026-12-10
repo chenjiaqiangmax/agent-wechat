@@ -11,9 +11,11 @@ mod call_actions;
 pub use call_actions::{CallActionRecord, CallLocalEndReason, CallSessionStatus};
 mod checkpoint;
 mod contact_mutations;
+mod cowagent_calls;
 pub mod copy;
 mod group_mutations;
 pub use contact_mutations::*;
+pub use cowagent_calls::*;
 mod media;
 mod media_files;
 mod metadata;
@@ -45,7 +47,7 @@ pub use retention::{
 };
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-pub use settings::AccountSettings;
+pub use settings::{normalize_cowagent_endpoint, AccountSettings, CowagentSettings};
 /// Events the log keeps, newest first.
 pub const EVENT_LIMIT: i64 = 10_000;
 /// Keep the newest [`EVENT_LIMIT`] events by row count. Merged progress events
@@ -174,7 +176,7 @@ pub struct Account {
 }
 
 /// The `registry.sqlite` schema version after every migration.
-pub const REGISTRY_SCHEMA_VERSION: i64 = 4;
+pub const REGISTRY_SCHEMA_VERSION: i64 = 6;
 
 pub struct Store {
     pub root: PathBuf,
@@ -285,6 +287,16 @@ impl Store {
         if version < 4 {
             db.execute_batch(include_str!(
                 "../migrations/registry/V004__media_download_settings.sql"
+            ))?;
+        }
+        if version < 5 {
+            db.execute_batch(include_str!(
+                "../migrations/registry/V005__cowagent_settings.sql"
+            ))?;
+        }
+        if version < 6 {
+            db.execute_batch(include_str!(
+                "../migrations/registry/V006__cowagent_calls.sql"
             ))?;
         }
         let server_id = db.query_row(

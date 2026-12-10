@@ -19,6 +19,7 @@ import { desktop, desktopCallActions, desktopConnect, desktopInvoke, desktopNoti
 import { DesktopWelcome, DesktopPreferences } from "./desktop-ui.tsx";
 import { LocalCacheSettings } from "./local-cache-settings.tsx";
 import { BroadcastPage } from "./broadcast-page.tsx";
+import { CowagentPage } from "./cowagent-page.tsx";
 import { GroupSettings } from "./group-settings.tsx";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
@@ -1188,6 +1189,8 @@ function Chats({
   const section = view.name === "contacts" || view.name === "friend-requests" ? "contacts" : "chats";
   // The broadcast page is its own screen; it keeps the chat list untouched.
   const broadcast = view.name === "broadcast";
+  // The CowAgent channel is its own account-level screen, like broadcast.
+  const cowagent = view.name === "cowagent";
   const routeThread = "thread" in view ? view.thread : null;
   const mobile = routeThread !== null || view.name === "friend-requests";
   const details = view.name === "info";
@@ -1593,6 +1596,14 @@ function Chats({
         >
           <Icon name="clock" />
         </button>
+        <button
+          className={`nav-btn ${cowagent ? "active" : ""}`}
+          aria-label={t("main.cowagent")}
+          title={t("main.cowagent")}
+          onClick={() => router.push({ name: "cowagent", ...here })}
+        >
+          <Icon name="sparkles" />
+        </button>
         <div className="rail-spacer" />
         <button
           className="nav-btn"
@@ -1717,7 +1728,7 @@ function Chats({
           )}
         </div>
       </aside>
-      {broadcast ? <BroadcastPage client={connection.session.client} account={state.account!}/> : view.name==="friend-requests" ? <FriendRequests connection={connection} account={state.account!} requests={requests} review={setRequestSelection} back={()=>router.push({name:"contacts",...here})}/> : <main className="workspace">
+      {broadcast ? <BroadcastPage client={connection.session.client} account={state.account!}/> : cowagent ? <CowagentPage client={connection.session.client} account={state.account!}/> : view.name==="friend-requests" ? <FriendRequests connection={connection} account={state.account!} requests={requests} review={setRequestSelection} back={()=>router.push({name:"contacts",...here})}/> : <main className="workspace">
         <header className="chat-header">
           <Button
             icon="back"

@@ -78,6 +78,62 @@ export type NativeBroadcastTaskInput = Omit<
   NativeBroadcastTask,
   "id" | "createdAt" | "updatedAt" | "lastRunAt" | "nextRunAt" | "lastResult"
 >;
+/**
+ * One account's CowAgent channel.
+ *
+ * The key is write-only: this shape reports only whether one is stored, so a
+ * value the daemon returns can never leak into a page or a log.
+ */
+export type NativeCowagentSettings = {
+  enabled: boolean;
+  endpoint: string;
+  apiKeyPresent: boolean;
+  allowlist: string[];
+};
+/** What a client sends. An absent `apiKey` keeps the stored key; `""` clears it. */
+export type NativeCowagentInput = {
+  enabled: boolean;
+  endpoint: string;
+  allowlist: string[];
+  apiKey?: string;
+};
+/**
+ * One finished CowAgent call, as the log tab shows it.
+ *
+ * `source` says who started it: `reply` is the worker answering a message,
+ * `test` is the button on the configuration page. `threadId` and `messageId`
+ * are only set for a `reply`, and `error` only for a failed call.
+ */
+export type NativeCowagentCall = {
+  id: number;
+  createdAt: string;
+  source: "reply" | "test";
+  threadId: string | null;
+  messageId: string | null;
+  endpoint: string;
+  requestText: string;
+  responseText: string | null;
+  status: "ok" | "failed";
+  error: string | null;
+  durationMs: number;
+};
+/** One page of the log, newest first. `nextBefore` feeds the next request. */
+export type NativeCowagentCallPage = {
+  items: NativeCowagentCall[];
+  nextBefore: number | null;
+};
+/** What the test button sends: the address on screen, and its key when one was typed. */
+export type NativeCowagentTestInput = {
+  endpoint: string;
+  apiKey?: string;
+};
+/** The result of one test call, shown where the button is. */
+export type NativeCowagentTestResult = {
+  ok: boolean;
+  response?: string | null;
+  error?: string | null;
+  durationMs: number;
+};
 export type NativeBroadcastTargetResult = {
   threadId: string;
   ok: boolean;
@@ -211,6 +267,35 @@ export class NativeWeChatClient {
   forgetCredentials(accountId: string, idempotencyKey: string, confirm: true): Promise<NativeOperation> {
     if (confirm !== true || !idempotencyKey || /[\r\n]/.test(idempotencyKey)) throw new Error("Explicit confirmation and an idempotency key are required");
     return this.request(`v1/accounts/${id(accountId)}/forget-credentials`, { method: "POST", headers: { "Idempotency-Key": idempotencyKey }, body: JSON.stringify({ confirm: true }) });
+  }
+  /** The CowAgent channel of one account. The key itself is never returned. */
+  cowagentSettings(accountId: string, signal?: AbortSignal): Promise<NativeCowagentSettings> {
+    return this.request(`v1/accounts/${id(accountId)}/cowagent`, { signal });
+  }
+  /** Replace the channel whole. Omitting `apiKey` keeps the stored key. */
+  replaceCowagentSettings(accountId: string, settings: NativeCowagentInput, signal?: AbortSignal): Promise<NativeCowagentSettings> {
+    return this.request(`v1/accounts/${id(accountId)}/cowagent`, { method: "PUT", body: JSON.stringify(settings), signal });
+  }
+  /**
+   * One page of this account's CowAgent call log, newest first.
+   *
+   * `before` is the `nextBefore` of the page already shown, so paging back does
+   * not shift when new calls arrive underneath.
+   */
+  cowagentCalls(accountId: string, options: { before?: number | null; limit?: number } = {}, signal?: AbortSignal): Promise<NativeCowagentCallPage> {
+    const query = new URLSearchParams();
+    if (options.before != null) query.set("before", String(options.before));
+    if (options.limit != null) query.set("limit", String(options.limit));
+    return this.request(`v1/accounts/${id(accountId)}/cowagent/calls${query.size ? `?${query}` : ""}`, { signal });
+  }
+  /**
+   * Try the settings on screen without saving them.
+   *
+   * The stored policy is untouched: this is a probe of one address and key, and
+   * the call is logged like any other so the log tab shows what was tried.
+   */
+  testCowagent(accountId: string, input: NativeCowagentTestInput, signal?: AbortSignal): Promise<NativeCowagentTestResult> {
+    return this.request(`v1/accounts/${id(accountId)}/cowagent/test`, { method: "POST", body: JSON.stringify(input), signal });
   }
   /** Scheduled group messages for one account. Every task carries its own schedule. */
   broadcastTasks(accountId: string, signal?: AbortSignal): Promise<{ items: NativeBroadcastTask[] }> {

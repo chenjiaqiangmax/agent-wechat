@@ -32,6 +32,9 @@ mod actions;
 pub(crate) mod big_xml;
 #[path = "bootstrap.rs"]
 mod bootstrap;
+/// Answers allowed conversations through an OpenAI-compatible endpoint.
+#[path = "cowagent_worker.rs"]
+mod cowagent_worker;
 #[path = "identity.rs"]
 mod identity;
 #[path = "official_profile.rs"]
@@ -2452,6 +2455,7 @@ impl Core {
             self.start_push_worker(&account.id)?;
             self.start_received_media_worker(&account.id);
             self.start_broadcast_worker(&account.id);
+            self.start_cowagent_worker(&account.id);
             let core = self.clone();
             let waker = self.account_waker(&account.id);
             tokio::spawn(async move {

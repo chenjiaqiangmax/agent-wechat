@@ -502,6 +502,10 @@ const TAGS: &[(&str, &str)] = &[
         "Voice and video calls. The two sockets are described in asyncapi.json.",
     ),
     ("contacts", "Saved contacts and their avatars."),
+    (
+        "cowagent",
+        "Answering permitted chats through an OpenAI-compatible endpoint.",
+    ),
     ("events", "The replayable event log and stream."),
     ("groups", "Saved groups, their members and group changes."),
     ("media", "Uploads, media assets, downloads and jobs."),
