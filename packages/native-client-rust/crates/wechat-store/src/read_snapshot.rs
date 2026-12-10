@@ -40,6 +40,7 @@ impl Store {
         let db = pin(&self.root.join("registry.sqlite"))?;
         Self::require_registered(&db, account)?;
         Ok(Self {
+            control: Mutex::new(Default::default()),
             root: self.root.clone(),
             server_id: self.server_id.clone(),
             db: Mutex::new(db),

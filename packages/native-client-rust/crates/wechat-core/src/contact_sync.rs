@@ -67,7 +67,13 @@ impl Core {
         if self.upstream.kind() == crate::upstream::UpstreamKind::Simulator {
             return Ok(());
         }
+        let drain_started = std::time::Instant::now();
+        let mut pages: u64 = 0;
+        let mut upstream_total = std::time::Duration::ZERO;
+        let mut commit_total = std::time::Duration::ZERO;
+        let mut state_total = std::time::Duration::ZERO;
         for page in 0..32 {
+            pages += 1;
             let guard = self.lock_account(account).await?;
             let core = self.clone();
             let owned = account.to_owned();
@@ -80,10 +86,17 @@ impl Core {
                 let expected = core.store.runtime(&owned, "account-state")?.context("auth_required")?;
                 let cursor = core.contact_cursor(&owned)?;
                 let sync_cursor = core.cursor(&owned)?;
+                let upstream_started = std::time::Instant::now();
                 let batch = permit.transfer(&core, &owned, || core.account_upstream(&owned)?.contact_sync(&mut state, &cursor, &sync_cursor, page != 0))?;
+                upstream_total += upstream_started.elapsed();
+                let started = std::time::Instant::now();
+                let commit_started = std::time::Instant::now();
+                let state_ms = started.elapsed();
                 core.save_push_state(&owned, &state, &expected, &active)?;
                 let more = batch.continuation.iter().any(|value| *value != 0);
                 let stalled = more && batch.cursor == cursor;
+                commit_total += commit_started.elapsed();
+                state_total += state_ms;
                 core.commit_contact_batch(&owned, batch)?;
                 core.publish_contact_checkpoint(&owned, &active)?;
                 if stalled { bail!("contact_sync_cursor_did_not_progress"); }
@@ -94,9 +107,23 @@ impl Core {
                 Ok(more)
             }).await?;
             if !more {
+                self.perf.observe_contact_drain(
+                    pages,
+                    drain_started.elapsed(),
+                    upstream_total,
+                    commit_total,
+                    state_total,
+                );
                 return Ok(());
             }
         }
+        self.perf.observe_contact_drain(
+            pages,
+            drain_started.elapsed(),
+            upstream_total,
+            commit_total,
+            state_total,
+        );
         bail!("contact_sync_page_limit")
     }
     fn commit_contact_batch(&self, account: &str, batch: ContactSyncBatch) -> Result<()> {

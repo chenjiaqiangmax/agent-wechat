@@ -170,7 +170,10 @@ test("sign-out clears only its account and disconnect revokes the remaining URLs
   assert.equal(cache.peek(asset("photo", { accountId: "b" })).url, bv.url);
   cache.close();
   await assert.rejects(fetch(bv.url));
-  assert.throws(() => cache.acquire(asset()), /not available/);
+  // acquire() reports an unavailable copy through `ready`, not by throwing:
+  // callers await it inside an effect and attach `.catch` there, so a
+  // synchronous throw would escape before any handler existed.
+  await assert.rejects(cache.acquire(asset()).ready, /not available/);
   a.release();
   b.release();
 });
@@ -184,11 +187,10 @@ test("failed reads are retryable and advertised media never enters the preview c
     },
   });
   t.after(() => cache.close());
-  assert.throws(
-    () =>
-      cache.acquire(
-        asset("pending", { state: "pending", actualVariant: null }),
-      ),
+  await assert.rejects(
+    cache.acquire(
+      asset("pending", { state: "pending", actualVariant: null }),
+    ).ready,
     /not available/,
   );
   const first = cache.acquire(asset());

@@ -56,6 +56,11 @@ payloads! {
     "CustomSticker" => wechat_core::CustomSticker,
     "CustomStickerList" => wechat_core::CustomStickerList,
     "StickerPreparationRequest" => wechat_core::StickerPreparationRequest,
+    "NativeBroadcastTaskInput" => crate::broadcast_tasks::TaskInput,
+    "NativeBroadcastTask" => wechat_store::broadcast::BroadcastTask,
+    "NativeBroadcastTaskList" => crate::broadcast_tasks::TaskList,
+    "NativeBroadcastRemoval" => crate::broadcast_tasks::Removal,
+    "NativeBroadcastRunResult" => crate::broadcast_tasks::RunResult,
     "TokenRequest" => crate::TokenRequest,
     "CreateAccountRequest" => crate::CreateAccountRequest,
     "UpdateAccountRequest" => crate::actions::UpdateAccountRequest,
@@ -293,6 +298,7 @@ fn param_doc(path: &str, name: &str) -> String {
                 "custom-stickers" => "Stable Saved sticker identity.",
                 "sticker-preparations" => "Preparation job ID.",
                 "uploads" => "Upload source ID.",
+                "broadcast-tasks" => "Scheduled task ID.",
                 other => panic!("describe the {{id}} parameter after /{other}/"),
             }
         }
@@ -488,10 +494,18 @@ const TAGS: &[(&str, &str)] = &[
     ),
     ("auth", "Signing in, connecting and signing out."),
     (
+        "broadcast",
+        "Scheduled group messages: daily or weekly tasks with their own text and groups.",
+    ),
+    (
         "calls",
         "Voice and video calls. The two sockets are described in asyncapi.json.",
     ),
     ("contacts", "Saved contacts and their avatars."),
+    (
+        "cowagent",
+        "Answering permitted chats through an OpenAI-compatible endpoint.",
+    ),
     ("events", "The replayable event log and stream."),
     ("groups", "Saved groups, their members and group changes."),
     ("media", "Uploads, media assets, downloads and jobs."),

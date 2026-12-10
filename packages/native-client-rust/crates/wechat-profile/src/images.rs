@@ -325,6 +325,35 @@ impl ProfileReader {
             if m.len() > crate::MAX_DAT_PLAINTEXT_BYTES as u64 + 31 {
                 return Err(ProfileError::ResourceLimit);
             }
+            // `MessageResourceDetail.size` is the STORED `.dat` length: on the
+            // real profile a 118867-byte file advertises 118867 while it
+            // decrypts to 118836, the 31 bytes being the header and AES
+            // padding. So compare against `m.len()` — the stored length — and
+            // only when the profile advertises a resource at all. With no
+            // resource every suffix is Unknown and the caller still has the
+            // content-MD5 answer, which needs the bytes, so that case must not
+            // be skipped here.
+            let role = if resource.as_ref().is_some_and(|r| {
+                r.base == base && r.details.get(suffix).copied() == Some(m.len())
+            }) {
+                match suffix {
+                    "_h" => VerifiedImageQuality::Original,
+                    "" => VerifiedImageQuality::Standard,
+                    "_t" => VerifiedImageQuality::Thumbnail,
+                    _ => VerifiedImageQuality::Unknown,
+                }
+            } else {
+                VerifiedImageQuality::Unknown
+            };
+            let wanted = match quality {
+                ImageQuality::Original => Some(VerifiedImageQuality::Original),
+                ImageQuality::Standard => Some(VerifiedImageQuality::Standard),
+                ImageQuality::Thumbnail => Some(VerifiedImageQuality::Thumbnail),
+                ImageQuality::Best => None,
+            };
+            if resource.is_some() && wanted.is_some_and(|wanted| role != wanted) {
+                continue;
+            }
             let before = m.modified()?;
             let mut data = Vec::with_capacity(m.len() as usize);
             fs::File::open(&p)?
@@ -342,18 +371,6 @@ impl ProfileReader {
             let original = hash
                 .as_deref()
                 .is_some_and(|expected| format!("{:x}", Md5::digest(&plain)) == expected);
-            let role = if resource.as_ref().is_some_and(|r| {
-                r.base == base && r.details.get(suffix).copied() == Some(data.len() as u64)
-            }) {
-                match suffix {
-                    "_h" => VerifiedImageQuality::Original,
-                    "" => VerifiedImageQuality::Standard,
-                    "_t" => VerifiedImageQuality::Thumbnail,
-                    _ => VerifiedImageQuality::Unknown,
-                }
-            } else {
-                VerifiedImageQuality::Unknown
-            };
             // Equal bytes can legitimately occupy multiple advertised roles. Honor
             // an explicit resource-bound role before comparing original content.
             let verified = match quality {
@@ -363,14 +380,6 @@ impl ProfileReader {
                 _ if original => VerifiedImageQuality::Original,
                 _ => role,
             };
-            if match quality {
-                ImageQuality::Original => verified != VerifiedImageQuality::Original,
-                ImageQuality::Standard => verified != VerifiedImageQuality::Standard,
-                ImageQuality::Thumbnail => verified != VerifiedImageQuality::Thumbnail,
-                ImageQuality::Best => false,
-            } {
-                continue;
-            }
             variants.push(CachedImage {
                 media: CachedBytes {
                     media_type: mime,

@@ -125,6 +125,192 @@
         ],
         "type": "object"
       },
+      "BroadcastAttachment": {
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          },
+          "size": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sourceId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "sourceId",
+          "name",
+          "size"
+        ],
+        "type": "object"
+      },
+      "BroadcastAttachmentInput": {
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          },
+          "size": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sourceId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "sourceId"
+        ],
+        "type": "object"
+      },
+      "BroadcastResult": {
+        "properties": {
+          "at": {
+            "description": "When the run finished, in unix seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/BroadcastTargetResult"
+            },
+            "type": "array"
+          },
+          "scheduledAt": {
+            "description": "The slot this run belonged to, in unix seconds.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "at",
+          "scheduledAt",
+          "results"
+        ],
+        "type": "object"
+      },
+      "BroadcastTargetResult": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId",
+          "ok"
+        ],
+        "type": "object"
+      },
+      "BroadcastTask": {
+        "properties": {
+          "attachment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BroadcastAttachment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastResult": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BroadcastResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastRunAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "nextRunAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scheduleKind": {
+            "description": "`daily` or `weekly`.",
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "text": {
+            "type": "string"
+          },
+          "timeOfDay": {
+            "description": "`HH:MM` local time.",
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "weekdays": {
+            "description": "ISO weekdays (1=Monday .. 7=Sunday); empty for daily tasks.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "enabled",
+          "scheduleKind",
+          "timeOfDay",
+          "weekdays",
+          "text",
+          "attachment",
+          "targets",
+          "createdAt",
+          "updatedAt",
+          "lastRunAt",
+          "nextRunAt",
+          "lastResult"
+        ],
+        "type": "object"
+      },
       "CallAudioFormat": {
         "additionalProperties": false,
         "description": "The PCM format of call audio. The daemon currently supports only 16,000 Hz,\nmono, 20 ms frames.",
@@ -1947,6 +2133,181 @@
         },
         "required": [
           "confirmAccountId"
+        ],
+        "type": "object"
+      },
+      "NativeBroadcastRemoval": {
+        "description": "The result of deleting a task that existed.",
+        "properties": {
+          "removed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed"
+        ],
+        "type": "object"
+      },
+      "NativeBroadcastRunResult": {
+        "description": "One manual run: every target with its own outcome.",
+        "properties": {
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/BroadcastTargetResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "type": "object"
+      },
+      "NativeBroadcastTask": {
+        "properties": {
+          "attachment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BroadcastAttachment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastResult": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BroadcastResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastRunAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "nextRunAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scheduleKind": {
+            "description": "`daily` or `weekly`.",
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "text": {
+            "type": "string"
+          },
+          "timeOfDay": {
+            "description": "`HH:MM` local time.",
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "weekdays": {
+            "description": "ISO weekdays (1=Monday .. 7=Sunday); empty for daily tasks.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "enabled",
+          "scheduleKind",
+          "timeOfDay",
+          "weekdays",
+          "text",
+          "attachment",
+          "targets",
+          "createdAt",
+          "updatedAt",
+          "lastRunAt",
+          "nextRunAt",
+          "lastResult"
+        ],
+        "type": "object"
+      },
+      "NativeBroadcastTaskInput": {
+        "description": "What a client sends when it writes a task.\n\nThe server owns the id, the timestamps, the next slot and the last result, so\na client never has to send them and whatever it does send is discarded.",
+        "properties": {
+          "attachment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BroadcastAttachmentInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "scheduleKind": {
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "text": {
+            "default": "",
+            "type": "string"
+          },
+          "timeOfDay": {
+            "type": "string"
+          },
+          "weekdays": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled",
+          "scheduleKind",
+          "timeOfDay",
+          "targets"
+        ],
+        "type": "object"
+      },
+      "NativeBroadcastTaskList": {
+        "description": "The list envelope, so the shape a caller reads is the shape the docs describe.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BroadcastTask"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -6008,6 +6369,356 @@
         ]
       }
     },
+    "/v1/accounts/{a}/broadcast-tasks": {
+      "get": {
+        "operationId": "listBroadcastTasks",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeBroadcastTaskList"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "List the scheduled group messages of an account. Each task owns its schedule, text and groups.",
+        "tags": [
+          "broadcast"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeBroadcastTaskList"
+          }
+        ]
+      },
+      "post": {
+        "operationId": "createBroadcastTask",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeBroadcastTaskInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeBroadcastTask"
+                }
+              }
+            },
+            "description": "Created."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "send"
+            ]
+          }
+        ],
+        "summary": "Create a scheduled group message. The first slot is the next time the schedule allows.",
+        "tags": [
+          "broadcast"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeBroadcastTask"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/broadcast-tasks/{id}": {
+      "delete": {
+        "operationId": "removeBroadcastTask",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Scheduled task ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeBroadcastRemoval"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "send"
+            ]
+          }
+        ],
+        "summary": "Delete a scheduled group message.",
+        "tags": [
+          "broadcast"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeBroadcastRemoval"
+          }
+        ]
+      },
+      "get": {
+        "operationId": "readBroadcastTask",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Scheduled task ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeBroadcastTask"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read one scheduled group message.",
+        "tags": [
+          "broadcast"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeBroadcastTask"
+          }
+        ]
+      },
+      "patch": {
+        "operationId": "updateBroadcastTask",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Scheduled task ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeBroadcastTaskInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeBroadcastTask"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "send"
+            ]
+          }
+        ],
+        "summary": "Replace a task whole. Enabling it or moving its schedule recomputes the first slot instead of firing one that already passed.",
+        "tags": [
+          "broadcast"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeBroadcastTask"
+          }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/broadcast-tasks/{id}/run": {
+      "post": {
+        "operationId": "runBroadcastTask",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Scheduled task ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeBroadcastRunResult"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "send"
+            ]
+          }
+        ],
+        "summary": "Send a task now without changing its schedule, so an operator can confirm the text and groups first.",
+        "tags": [
+          "broadcast"
+        ],
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/NativeBroadcastRunResult"
+          }
+        ]
+      }
+    },
     "/v1/accounts/{a}/calls/current": {
       "get": {
         "operationId": "getCurrentCall",
@@ -7195,6 +7906,101 @@
           {
             "$ref": "#/components/schemas/NativeOperation"
           }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/cowagent": {
+      "get": {
+        "operationId": "getCowagentSettings",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Show the CowAgent channel of an account: whether it is on, where it sends, which peers may use it, and whether a key is stored. The key itself is never returned.",
+        "tags": [
+          "cowagent"
+        ]
+      },
+      "put": {
+        "operationId": "replaceCowagentSettings",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {},
+              "x-agent-wechat-untyped": true
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Replace the CowAgent channel of an account. An omitted apiKey keeps the stored key and an empty one clears it; the key is sealed before it is stored.",
+        "tags": [
+          "cowagent"
         ]
       }
     },
@@ -12572,12 +13378,20 @@
       "name": "auth"
     },
     {
+      "description": "Scheduled group messages: daily or weekly tasks with their own text and groups.",
+      "name": "broadcast"
+    },
+    {
       "description": "Voice and video calls. The two sockets are described in asyncapi.json.",
       "name": "calls"
     },
     {
       "description": "Saved contacts and their avatars.",
       "name": "contacts"
+    },
+    {
+      "description": "Answering permitted chats through an OpenAI-compatible endpoint.",
+      "name": "cowagent"
     },
     {
       "description": "The replayable event log and stream.",

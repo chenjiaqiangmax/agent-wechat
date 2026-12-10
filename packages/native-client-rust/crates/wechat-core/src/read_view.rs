@@ -196,7 +196,11 @@ impl Core {
                 }
             }
         }
-        result.context("read worker stopped")?
+        let result = result.context("read worker stopped")?;
+        if let Ok((_, timing)) = &result {
+            self.perf.observe_read(timing);
+        }
+        result
     }
 }
 

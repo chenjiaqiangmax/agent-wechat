@@ -24,6 +24,33 @@ pub enum SqlValue {
     Blob(String),
 }
 pub type RawFields = BTreeMap<String, SqlValue>;
+/// Avatar rosters shared between `OwnedReaderCache` and every `ProfileReader` it
+/// hands out. Outer key is the snapshot generation, inner key the room set, so a
+/// rebuilt snapshot can never be answered from older bytes.
+/// Avatar rosters cached per room, per snapshot generation.
+///
+/// Per room rather than per room set: a page asks for the rooms its rows name,
+/// so consecutive pages share most rooms and a page-shaped key would miss every
+/// time. The generation is the outer key so a rebuilt snapshot cannot be answered
+/// from older bytes.
+pub type SharedRosters = std::sync::Arc<
+    std::sync::Mutex<BTreeMap<String, BTreeMap<String, Vec<GroupMember>>>>,
+>;
+
+/// Contact labels (`username` -> display label), cached per generation.
+///
+/// `thread_summaries` calls `labels()` once per catalog page and the scan covers
+/// every contact, so it must outlive one request; `OwnedReaderCache` builds a new
+/// `ProfileReader` for each. The generation key means a rebuilt snapshot rereads.
+pub type SharedLabels = std::sync::Arc<std::sync::Mutex<Option<(String, BTreeMap<String, String>)>>>;
+
+/// `Name2Id` per shard (database -> id -> username), cached per generation.
+/// `messages_by_ids` walks one group per shard and would otherwise rescan the
+/// same table for every group in a single request.
+pub type SharedNames = std::sync::Arc<
+    std::sync::Mutex<BTreeMap<String, (String, BTreeMap<i64, String>)>>,
+>;
+
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -214,4 +241,25 @@ pub struct MessageQuery {
     pub limit: Option<usize>,
     pub cursor: Option<String>,
     pub message_type: Option<i64>,
+}
+
+/// Outcome of comparing the two orderings a conversation preview can use on one
+/// message table. Reported by `ProfileReader::table_order_stats`.
+#[derive(Clone, Debug)]
+pub struct TableOrderStats {
+    pub table: String,
+    /// Rows in the table.
+    pub rows: i64,
+    /// Rows whose `sort_seq` is NULL: they cannot be ordered by it.
+    pub rows_without_sort: i64,
+    /// Rows the comparison covered.
+    pub pairs: i64,
+    /// Whether both orderings selected the same row.
+    pub same_first: bool,
+    pub first_by_time: i64,
+    pub first_by_sort: i64,
+    /// `sort_seq - create_time*1000` over the table.
+    pub slot_min: i64,
+    pub slot_max: i64,
+    pub slot_zero: i64,
 }

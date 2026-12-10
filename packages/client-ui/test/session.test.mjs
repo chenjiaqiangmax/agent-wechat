@@ -2109,3 +2109,86 @@ test("message.updated refreshes an expanded forwarded card in place", async (t) 
   assert.equal(hub.snapshot().messages[0].appMessageType, 19);
   assert.equal(hub.snapshot().messages[0].body, expanded.body);
 });
+
+test("a burst of metadata.changed re-reads the catalog once and lands a catch-up read", async (t) => {
+  // A metadata sync emits one `metadata.changed` per finished receipt. Each one
+  // used to re-read the whole address book; the throttle keeps the threads live
+  // and reads the catalog at most once per window, landing a late read for a
+  // burst that ends inside it. Real timers here, so the window is real time.
+  let contactsReads = 0;
+  const WINDOW = 800;
+  const hub = new HubSession(
+    client({
+      contacts: async () => {
+        contactsReads++;
+        return page([]);
+      },
+    }),
+    undefined,
+    undefined,
+    Date.now,
+    undefined,
+    WINDOW,
+  );
+  t.after(() => hub.close());
+  await hub.activate("a");
+  await eventually(() => hub.snapshot().threads.length === 1);
+  const afterActivate = contactsReads;
+
+  // Three events inside one window: only the first carries the catalog.
+  await hub.consume({ cursor: "30", kind: "metadata.changed", data: { kind: "contacts" } }, "a");
+  await hub.consume({ cursor: "31", kind: "metadata.changed", data: { kind: "contacts" } }, "a");
+  await hub.consume({ cursor: "32", kind: "metadata.changed", data: { kind: "contacts" } }, "a");
+  assert.equal(
+    contactsReads - afterActivate,
+    1,
+    "a burst must not re-read the catalog once per receipt",
+  );
+
+  // The throttled burst still owes one catalog read; the timer lands it.
+  await eventually(() => contactsReads - afterActivate >= 2);
+  assert.equal(contactsReads - afterActivate, 2, "the burst owes exactly one catch-up read");
+
+  // After the window passed, the next event carries the catalog again.
+  await new Promise((done) => setTimeout(done, WINDOW + 50));
+  await hub.consume({ cursor: "33", kind: "metadata.changed", data: { kind: "contacts" } }, "a");
+  assert.equal(contactsReads - afterActivate, 3);
+});
+
+test("a direct contact.updated still re-reads the catalog without waiting", async (t) => {
+  // Only metadata.changed is throttled: a change the operator made lands at once.
+  let contactsReads = 0;
+  const hub = new HubSession(
+    client({
+      contacts: async () => {
+        contactsReads++;
+        return page([]);
+      },
+    }),
+    undefined,
+    undefined,
+    Date.now,
+    undefined,
+    800,
+  );
+  t.after(() => hub.close());
+  await hub.activate("a");
+  await eventually(() => hub.snapshot().threads.length === 1);
+  const afterActivate = contactsReads;
+
+  // Consume the window with a metadata event first.
+  await hub.consume({ cursor: "40", kind: "metadata.changed", data: { kind: "contacts" } }, "a");
+  const afterFirst = contactsReads - afterActivate;
+  assert.equal(afterFirst, 1);
+
+  // A direct contact update must not be throttled by the window it landed in.
+  await hub.consume(
+    { cursor: "41", kind: "contact.updated", data: { contactId: "peer" } },
+    "a",
+  );
+  assert.equal(
+    contactsReads - afterActivate,
+    2,
+    "a direct contact change must land immediately",
+  );
+});

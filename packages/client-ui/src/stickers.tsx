@@ -7,6 +7,7 @@ import { readableError } from "./session.ts";
 import { t } from "./i18n.ts";
 import { Button, Icon } from "./ui.tsx";
 import { StickerJobError, waitStickerJob } from "./sticker-jobs.ts";
+import { mediaPreviewIdentity } from "./media-preview-cache.ts";
 import { FPS_STOPS, MAX_STICKER_EDGE, PHONE_STICKER_EDGE, defaultOptions, sourceKind, exceedsStickerEdge, maxLength, readStickerSource, requestKey, sizeStops, stickerRequest, stopPosition, trimRange, withLength, withStart, type StickerOptions, type StickerRequestOptions, type StickerSource } from "./sticker-options.ts";
 import "./stickers.css";
 export { waitStickerJob } from "./sticker-jobs.ts";
@@ -22,9 +23,18 @@ async function previewTransfer<T>(action: () => Promise<T>, signal: AbortSignal)
   finally { const next=previewQueue.shift(); if(next) next(); else previewTransfers--; }
 }
 
-/** Authenticated bytes become a local image URL, never a token-bearing URL. */
-export function StickerImage({ client, account, asset, label, acquire = false }: { client: NativeWeChatClient; account: string; asset?: MediaAsset | null; label: string; acquire?: boolean }) {
-  const [url, setUrl] = useState("");
+/**
+ * Authenticated bytes become a local image URL, never a token-bearing URL.
+ *
+ * The URL comes from `connection.stickers`, so the same sticker is fetched once
+ * and stays painted across remounts (tab switches, closing and reopening the
+ * tray, the draft preview shown right after sending).
+ */
+export function StickerImage({ connection, account, asset, label, acquire = false }: { connection: Connection; account: string; asset?: MediaAsset | null; label: string; acquire?: boolean }) {
+  const client = connection.session.client;
+  const cache = connection.stickers;
+  const cached = asset ? cache.peek(asset) : undefined;
+  const [url, setUrl] = useState(cached?.url ?? "");
   const element = useRef<HTMLElement | null>(null);
   const [visible, setVisible] = useState(false);
   useEffect(() => {
@@ -34,33 +44,47 @@ export function StickerImage({ client, account, asset, label, acquire = false }:
     if (element.current) observer.observe(element.current);
     return () => observer.disconnect();
   }, []);
+  // The shared identity already carries id, variant and sha256, which is what
+  // tells two stickers apart after a re-download.
+  const identity = asset ? mediaPreviewIdentity(asset) : "";
   useEffect(() => {
-    if (!visible) return;
-    const abort = new AbortController(); let owned = "";
-    setUrl("");
+    if (!visible || !asset) return;
+    let active = true;
+    let lease: { ready: Promise<{ url: string }>; release: () => void } | undefined;
+    const abort = new AbortController();
     void (async () => {
-      let current=asset;
-      if (current && current.state!=="available" && acquire && current.id.startsWith("sticker_preview_")) {
-        const id=current.id;
-        current=await previewTransfer(async()=> {
-          await waitStickerJob(client,account,await client.downloadSticker(account,{assetId:id},crypto.randomUUID(),abort.signal),abort.signal);
-          abort.signal.throwIfAborted();return client.mediaAsset(account,id);
-        },abort.signal);
+      let current: MediaAsset | null | undefined = asset;
+      // Pack artwork the hub has not fetched yet is downloaded on demand; the
+      // Saved sticker itself is already available, so this only runs for packs.
+      if (current && current.state !== "available" && acquire && current.id.startsWith("sticker_preview_")) {
+        const id = current.id;
+        current = await previewTransfer(async () => {
+          await waitStickerJob(client, account, await client.downloadSticker(account, { assetId: id }, crypto.randomUUID(), abort.signal), abort.signal);
+          abort.signal.throwIfAborted();
+          return client.mediaAsset(account, id);
+        }, abort.signal);
       }
-      if (current?.state!=="available") return;
+      if (!active || current?.state !== "available") return;
       abort.signal.throwIfAborted();
-      const preview = current.contentType === "image/x-wxgf" || matchMedia("(prefers-reduced-motion: reduce)").matches;
-      const content=await client.mediaContent(account, current.id, { maxBytes: 16 * 1024 * 1024, signal: abort.signal, representation: preview && current.preview ? "preview" : "original" });
-      abort.signal.throwIfAborted();
-      owned = URL.createObjectURL(new Blob([new Uint8Array(content.bytes)], { type: content.contentType })); setUrl(owned);
-    })().catch(()=>{});
-    return () => { abort.abort(); if (owned) URL.revokeObjectURL(owned); };
-  }, [client, account, asset?.id, asset?.sha256, asset?.state, acquire, visible]);
-  return url ? <img ref={node => { element.current = node; }} src={url} alt={label} draggable={false} /> : <span ref={node => { element.current = node; }} className="sticker-unloaded" aria-label={label}><Icon name="smile" /></span>;
+      lease = cache.acquire(current);
+      try {
+        const content = await lease.ready;
+        if (active) setUrl(content.url);
+      } catch {
+        /* An unavailable tile keeps the smile placeholder; no spinner is shown. */
+      }
+    })().catch(() => {});
+    return () => {
+      active = false;
+      abort.abort();
+      lease?.release();
+    };
+  }, [cache, client, account, identity, acquire, visible]);
+  return url ? <img ref={node => { element.current = node; }} src={url} alt={label} draggable={false} decoding="async" /> : <span ref={node => { element.current = node; }} className="sticker-unloaded" aria-label={label}><Icon name="smile" /></span>;
 }
 
 /** Only visible tray tiles read metadata or acquire missing media. */
-function StickerTileImage({ client, account, item, pack }: { client: NativeWeChatClient; account: string; item: CustomSticker | StickerPackSticker; pack?: string }) {
+function StickerTileImage({ connection, client, account, item, pack }: { connection: Connection; client: NativeWeChatClient; account: string; item: CustomSticker | StickerPackSticker; pack?: string }) {
   const root = useRef<HTMLSpanElement>(null);
   const [visible, setVisible] = useState(false);
   const [asset, setAsset] = useState<MediaAsset | null | undefined>(item.original);
@@ -94,13 +118,13 @@ function StickerTileImage({ client, account, item, pack }: { client: NativeWeCha
     return () => abort.abort();
   }, [client, account, item.id, pack, visible]);
   return <span ref={root} className="sticker-tile-image" title={error || undefined}>
-    <StickerImage client={client} account={account} asset={visible ? asset : null} label={item.caption || t("stickers.sticker")} acquire={visible} />
+    <StickerImage connection={connection} account={account} asset={visible ? asset : null} label={item.caption || t("stickers.sticker")} acquire={visible} />
   </span>;
 }
 
 export function StickerDraftPreview({ connection, account, draft, remove }: { connection: Connection; account: string; draft: StickerDraft; remove: () => void }) {
   return <section className="sticker-draft" aria-label={t("stickers.draft")}>
-    <StickerImage client={connection.session.client} account={account} asset={draft.asset} label={draft.label} />
+    <StickerImage connection={connection} account={account} asset={draft.asset} label={draft.label} />
     <span>{draft.busy ? t("stickers.sending") : t("stickers.readyToSend")}{draft.error && <small role="alert">{draft.error}</small>}</span>
     <Button icon="close" label={t("stickers.discardDraft")} disabled={draft.busy} onClick={remove} />
   </section>;
@@ -175,7 +199,12 @@ export function StickerPicker({ connection, account, enabled, stage }: Props) {
   const key = (intent: string) => { let value = keys.current.get(intent); if (!value) { value = crypto.randomUUID(); keys.current.set(intent, value); } return value; };
   async function refresh() {
     const [list, packs] = await Promise.all([client.customStickers(account, signal()), client.stickerPacks(account, { membership: "added" }, signal())]);
-    guard(); setSaved(old => { const cached=new Map(old.items.map(item=>[item.id,item.original])); return {...list,items:list.items.map(item=>({...item,original:cached.get(item.id) ?? item.original}))}; }); setSavedLoaded(true); setAdded(packs.items); return packs;
+    guard(); setSaved(old => { const cached=new Map(old.items.map(item=>[item.id,item.original])); return {...list,items:list.items.map(item=>({...item,original:cached.get(item.id) ?? item.original}))}; }); setSavedLoaded(true); setAdded(packs.items);
+    // Warm the first row of Saved stickers while the tray is being drawn, so the
+    // tiles paint from cache instead of each starting its own request. The first
+    // tab is what opens, and these are the tiles people reach for most.
+    connection.stickers.prefetch(list.items.slice(0, 12).map(item => item.original));
+    return packs;
   }
   async function act(action: () => Promise<unknown>) {
     if (busy) return;
@@ -433,7 +462,7 @@ export function StickerPicker({ connection, account, enabled, stage }: Props) {
               if(placement) void move(drag.id,placement.afterId);
             }} onPointerCancel={clearDrag} onLostPointerCapture={clearDrag} onPointerLeave={()=>clearTimeout(hold.current)}
             onClick={() => void choose(item, tab === "saved" ? undefined : tab)}>
-            <StickerTileImage key={`${account}:${tab}:${item.id}`} client={client} account={account} item={item} pack={tab === "saved" ? undefined : tab} />
+            <StickerTileImage key={`${account}:${tab}:${item.id}`} connection={connection} client={client} account={account} item={item} pack={tab === "saved" ? undefined : tab} />
           </button>
           {edit && <><button className="sticker-remove" aria-label={t("stickers.removeItem", { index: index + 1 })} disabled={busy} onClick={() => void remove(item.id)}>×</button>
             <div className="sticker-keyboard-move"><button disabled={busy || index === 0} aria-label={t("stickers.moveEarlier", { index: index + 1 })} onClick={() => void move(item.id, index > 1 ? saved.items[index - 2].id : null)}>←</button><button disabled={busy || index === saved.items.length - 1} aria-label={t("stickers.moveLater", { index: index + 1 })} onClick={() => void move(item.id, saved.items[index + 1].id)}>→</button></div></>}
@@ -442,21 +471,21 @@ export function StickerPicker({ connection, account, enabled, stage }: Props) {
         {tab==="saved" && savedLimit<saved.items.length && <button onClick={()=>setSavedLimit(count=>count+25)}>{t("stickers.moreSaved")}</button>}
       </div>
       {error && <p className="sticker-error" role="alert">{error}</p>}
-      <footer>{edit ? <><span>{t("stickers.dragToReorder")}</span><button onClick={() => setEdit(false)}>{t("stickers.done")}</button></> : <><button disabled={busy} onClick={() => { setImports([]); fileInput.current?.click(); }}>{t("stickers.addStickers")}</button><button disabled={busy} onClick={() => void browse("browse")}>{t("stickers.browsePacks")}</button>{tab === "saved" && <button disabled={busy} onClick={() => setEdit(true)}>{t("stickers.edit")}</button>}</>}</footer>
+      <footer>{edit ? <><span>{t("stickers.dragToReorder")}</span><button onClick={() => setEdit(false)}>{t("stickers.done")}</button></> : <><button disabled={busy} onClick={() => { setImports(null); fileInput.current?.click(); }}>{t("stickers.addStickers")}</button><button disabled={busy} onClick={() => void browse("browse")}>{t("stickers.browsePacks")}</button>{tab === "saved" && <button disabled={busy} onClick={() => setEdit(true)}>{t("stickers.edit")}</button>}</>}</footer>
     </section>}
     <input className="attachment-input" ref={fileInput} type="file" multiple accept="image/*,video/mp4,video/quicktime" aria-label={t("stickers.chooseFiles")} onChange={event => { const files = Array.from(event.target.files ?? []); event.target.value = ""; if (files.length) review(files); }} />
     {dragPreview && createPortal(<div className="sticker-drag-preview" data-sticker-drag-id={dragPreview.id} aria-hidden="true" style={{ width:dragPreview.width, height:dragPreview.height, transform:`translate3d(${dragPreview.x}px,${dragPreview.y}px,0)` }}>{dragPreview.src ? <img src={dragPreview.src} alt="" draggable={false} /> : <span className="sticker-unloaded"><Icon name="smile" /></span>}</div>,document.body)}
     {browser && <StickerModal label={detail?.name || t("stickers.browsePacks")} close={() => { setBrowser(null); setDetail(null); }}>
       <header><div><h2>{detail?.name || t("stickers.browsePacks")}</h2>{detail && <p>{detail.description}</p>}</div><Button icon="close" label={t("stickers.close")} onClick={() => { setBrowser(null); setDetail(null); }} /></header>
-      {detail ? <><div className="sticker-detail-cover"><StickerImage client={client} account={account} asset={detailPreview?.original || detailPreview?.thumbnail || detail.cover || detail.icon} label={detailPreview?.caption || detail.name} acquire /></div><div className="sticker-pack-actions"><button onClick={() => setDetail(null)}>{t("stickers.back")}</button><span>{detail.membership === "added" ? t("stickers.added") : t("stickers.notAdded")}</span><button disabled={busy || (detail.membership !== "added" && detail.eligible !== true)} onClick={() => void membership(detail, detail.membership !== "added")}>{detail.membership === "added" ? t("stickers.removePack") : t("stickers.addPack")}</button></div>
-        {detail.membership!=="added" && <p>{t("stickers.previewHint")}</p>}<div className="sticker-grid pack-detail-grid">{detailItems.map((item, index) => <button key={item.id} className="sticker-pack-item" disabled={busy} aria-label={t(detail.membership === "added" ? "stickers.useItem" : "stickers.previewItem", { name: item.caption || String(index + 1) })} onClick={() => { if(detail.membership==="added") void choose(item, detail.id); else if(item.original?.state==="available") setDetailPreview(item); else void acquire(detail.id,item.id); }}><StickerImage client={client} account={account} asset={item.original?.state === "available" ? item.original : item.thumbnail} label={item.caption || t("stickers.sticker")} acquire /><span>{item.caption}</span></button>)}</div>
+      {detail ? <><div className="sticker-detail-cover"><StickerImage connection={connection} account={account} asset={detailPreview?.original || detailPreview?.thumbnail || detail.cover || detail.icon} label={detailPreview?.caption || detail.name} acquire /></div><div className="sticker-pack-actions"><button onClick={() => setDetail(null)}>{t("stickers.back")}</button><span>{detail.membership === "added" ? t("stickers.added") : t("stickers.notAdded")}</span><button disabled={busy || (detail.membership !== "added" && detail.eligible !== true)} onClick={() => void membership(detail, detail.membership !== "added")}>{detail.membership === "added" ? t("stickers.removePack") : t("stickers.addPack")}</button></div>
+        {detail.membership!=="added" && <p>{t("stickers.previewHint")}</p>}<div className="sticker-grid pack-detail-grid">{detailItems.map((item, index) => <button key={item.id} className="sticker-pack-item" disabled={busy} aria-label={t(detail.membership === "added" ? "stickers.useItem" : "stickers.previewItem", { name: item.caption || String(index + 1) })} onClick={() => { if(detail.membership==="added") void choose(item, detail.id); else if(item.original?.state==="available") setDetailPreview(item); else void acquire(detail.id,item.id); }}><StickerImage connection={connection} account={account} asset={item.original?.state === "available" ? item.original : item.thumbnail} label={item.caption || t("stickers.sticker")} acquire /><span>{item.caption}</span></button>)}</div>
         <details className="sticker-pack-id"><summary>{t("stickers.packId")}</summary><code>{detail.id}</code><button onClick={() => void navigator.clipboard.writeText(detail.id).catch(() => setError(t("stickers.copyFailed")))}>{t("stickers.copy")}</button></details>
-      </> : <><nav className="sticker-browser-tabs"><button aria-pressed={browser === "browse"} onClick={() => void browse("browse")}>{t("stickers.browse")}</button><button aria-pressed={browser === "added"} onClick={() => void browse("added")}>{t("stickers.added")}</button></nav><div className="sticker-pack-cards">{(browser === "added" ? added : catalog).map(pack => <button key={pack.id} onClick={() => void inspect(pack)} className="sticker-pack-card" disabled={busy}><StickerImage client={client} account={account} asset={pack.icon} label={pack.name} acquire /><span><strong>{pack.name}</strong><small>{pack.membership === "added" ? t("stickers.added") : t("stickers.previewPack")}</small></span><Icon name="chevron" /></button>)}</div>{browser === "browse" && cursor && <button disabled={busy} onClick={() => void browse("browse", cursor)}>{t("stickers.morePacks")}</button>}</>}
+      </> : <><nav className="sticker-browser-tabs"><button aria-pressed={browser === "browse"} onClick={() => void browse("browse")}>{t("stickers.browse")}</button><button aria-pressed={browser === "added"} onClick={() => void browse("added")}>{t("stickers.added")}</button></nav><div className="sticker-pack-cards">{(browser === "added" ? added : catalog).map(pack => <button key={pack.id} onClick={() => void inspect(pack)} className="sticker-pack-card" disabled={busy}><StickerImage connection={connection} account={account} asset={pack.icon} label={pack.name} acquire /><span><strong>{pack.name}</strong><small>{pack.membership === "added" ? t("stickers.added") : t("stickers.previewPack")}</small></span><Icon name="chevron" /></button>)}</div>{browser === "browse" && cursor && <button disabled={busy} onClick={() => void browse("browse", cursor)}>{t("stickers.morePacks")}</button>}</>}
       {busy && <p role="status">{t("stickers.working")}</p>}{error && <p role="alert" className="sticker-error">{error}</p>}
     </StickerModal>}
     {imports && <StickerModal className="sticker-import-modal" label={t("stickers.addToSaved")} close={() => { if (!busy) closeImports(); }} onDrop={drop}>
       <header><div><h2>{t("stickers.addToSaved")}</h2><p>{t("stickers.importHint")}</p></div><Button icon="close" label={t("stickers.close")} disabled={busy} onClick={() => closeImports()} /></header>
-      <div className="sticker-import-list">{imports.map(item => <StickerImportRow key={item.id} client={client} account={account} item={item} disabled={busy}
+      <div className="sticker-import-list">{imports.map(item => <StickerImportRow key={item.id} connection={connection} client={client} account={account} item={item} disabled={busy}
         select={selected => updateImport(item.id, { selected })} adjust={change => adjust(item.id, change)} retry={() => retry(item.id)} />)}</div>
       <footer><button disabled={busy} onClick={() => fileInput.current?.click()}>{t("stickers.chooseFiles")}</button><button className="sticker-add-submit" disabled={busy || !ready || pending} onClick={() => void addBatch()}>{busy ? t("stickers.saving") : t("stickers.addCount", { count: ready })}</button></footer>{error && <p role="alert">{error}</p>}
     </StickerModal>}
@@ -481,12 +510,12 @@ function preparedSummary(prepared: PreparedSticker) {
 
 const seconds = (ms: number) => (ms / 1000).toFixed(1);
 
-type ImportRowProps = { client: NativeWeChatClient; account: string; item: ImportItem; disabled: boolean; select: (selected: boolean) => void; adjust: (change: (source: StickerSource, options: StickerOptions) => StickerOptions) => void; retry: () => void };
-function StickerImportRow({ client, account, item, disabled, select, adjust, retry }: ImportRowProps) {
+type ImportRowProps = { connection: Connection; client: NativeWeChatClient; account: string; item: ImportItem; disabled: boolean; select: (selected: boolean) => void; adjust: (change: (source: StickerSource, options: StickerOptions) => StickerOptions) => void; retry: () => void };
+function StickerImportRow({ connection, client, account, item, disabled, select, adjust, retry }: ImportRowProps) {
   const entry = liveEntry(item), prepared = entry?.prepared ?? item.shown, preparing = isPreparing(item);
   return <article className="sticker-import-item">
     <input type="checkbox" aria-label={t("stickers.includeFile", { name: item.file.name })} checked={item.selected} disabled={disabled || item.added} onChange={event => select(event.target.checked)} />
-    <StickerImage client={client} account={account} asset={prepared?.original} label={item.file.name} />
+    <StickerImage connection={connection} account={account} asset={prepared?.original} label={item.file.name} />
     <div className="sticker-import-info">
       <strong>{item.file.name}</strong>
       <p className="sticker-import-status">{item.added ? t("stickers.added") : prepared && <span className={entry?.prepared ? undefined : "is-stale"}>{preparedSummary(prepared)}</span>}<span role="status">{preparing ? t("stickers.preparing") : ""}</span></p>

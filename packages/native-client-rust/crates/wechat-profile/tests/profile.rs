@@ -2,6 +2,17 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use md5::{Digest, Md5};
 use rusqlite::{params, Connection};
 use std::{fs, path::Path};
+/// Serializes the tests that assert on process-wide scan counters. Those
+/// counters are globals: any other test that scans a roster in parallel moves
+/// the number these tests read, which made them fail intermittently in a full
+/// run while passing alone. Holding this lock for the duration of such a test
+/// is what makes its delta mean anything.
+static COUNTER_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn counter_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    COUNTER_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 use wechat_profile::*;
 
 fn options() -> ReadOptions {
@@ -74,7 +85,12 @@ fn latest_messages_matches_history_order_and_each_shards_sender_namespace() {
     let table = format!("Msg_{:x}", Md5::digest(b"peer"));
     let c = Connection::open(d.path().join("account/db_storage/message/message_0.db")).unwrap();
     c.execute(
-        &format!("UPDATE {table} SET create_time=200,real_sender_id=1 WHERE local_id=1"),
+        // `sort_seq` is `create_time * 1000 + slot` on real rows and the preview
+        // orders by it, so a fixture that moves one clock must move both or it
+        // models a state the writer never produces.
+        &format!(
+            "UPDATE {table} SET create_time=200,sort_seq=200000,real_sender_id=1 WHERE local_id=1"
+        ),
         [],
     )
     .unwrap();
@@ -86,6 +102,26 @@ fn latest_messages_matches_history_order_and_each_shards_sender_namespace() {
     assert_eq!(latest["peer"].sender.as_deref(), Some("self"));
     assert_eq!(latest["peer"].outgoing, Some(true));
 }
+/// `latest_messages` must reach for the indexed `sort_seq`, not the unindexed
+/// `create_time`: on the real profile the two orderings pick the same row on all
+/// 187 tables, so no result-based test can tell them apart, yet the difference is
+/// 115ms against 23ms per 50 chats. This pins which one the query asks for.
+#[test]
+fn latest_messages_orders_by_the_indexed_column_not_the_unindexed_one() {
+    let d = fixture();
+    let r = reader(d.path());
+    r.latest_messages(&["peer".into()], Some("self")).unwrap();
+    let plan = r.last_latest_messages_sql();
+    assert!(
+        plan.contains("ORDER BY sort_seq DESC,local_id DESC"),
+        "latest_messages must order by the indexed sort_seq, got: {plan}"
+    );
+    assert!(
+        !plan.contains("ORDER BY create_time"),
+        "ordering by create_time walks the whole table per chat, got: {plan}"
+    );
+}
+
 #[test]
 fn latest_messages_does_not_decode_older_rows_or_accept_unreadable_shards() {
     let d = fixture();
@@ -330,6 +366,7 @@ fn cursor_rejects_query_mix_and_changed_generation() {
 }
 #[test]
 fn group_avatar_batch_matches_member_labels_and_isolates_inconsistent_rooms() {
+    let _counters = counter_test_guard();
     let d = fixture();
     let c = Connection::open(d.path().join("account/db_storage/contact/contact.db")).unwrap();
     let mut rooms = vec!["room@chatroom".to_string()];
@@ -355,7 +392,9 @@ fn group_avatar_batch_matches_member_labels_and_isolates_inconsistent_rooms() {
             .unwrap();
         }
     }
-    c.execute_batch("INSERT INTO chat_room VALUES(500,'inconsistent@chatroom','peer',X'0A0C0A04706565721204526F6F6D'); INSERT INTO chatroom_member VALUES(500,1)").unwrap();
+    // The room's official list names one member while two are on its roster: a
+    // genuine size disagreement, which the call must refuse to report.
+    c.execute_batch("INSERT INTO chat_room VALUES(500,'inconsistent@chatroom','peer',X'0A0C0A04706565721204526F6F6D'); INSERT INTO chatroom_member VALUES(500,1); INSERT INTO chatroom_member VALUES(500,2)").unwrap();
     rooms.push("inconsistent@chatroom".into());
     drop(c);
     let r = reader(d.path());
@@ -380,6 +419,343 @@ fn group_avatar_batch_matches_member_labels_and_isolates_inconsistent_rooms() {
             serde_json::to_value(expected.items).unwrap()
         );
     }
+}
+
+#[test]
+fn avatar_member_labels_prefer_the_contact_remark_over_the_nickname() {
+    let _counters = counter_test_guard();
+    // The avatar query projects only the columns its caller reads. `label` falls
+    // back through `remark`, then the room display name, then `nick_name`, so all
+    // three columns must be in that projection; dropping one silently changes the
+    // name shown beside a group avatar.
+    let d = fixture();
+    let c = Connection::open(d.path().join("account/db_storage/contact/contact.db")).unwrap();
+    c.execute(
+        "INSERT INTO chat_room VALUES(700,'labelled@chatroom','peer',X'')",
+        [],
+    )
+    .unwrap();
+    // Two members: one carries a remark and a different nickname, one carries
+    // only a nickname, so both fallback levels are exercised.
+    c.execute(
+        "INSERT INTO contact VALUES(7001,'with_remark','Nickname A','Remark A','',1)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO contact VALUES(7002,'nick_only','Nickname B','','',1)",
+        [],
+    )
+    .unwrap();
+    for id in [7001, 7002] {
+        c.execute("INSERT INTO chatroom_member VALUES(700,?1)", [id])
+            .unwrap();
+    }
+    drop(c);
+    let r = reader(d.path());
+    let previews = r.group_avatar_members(&["labelled@chatroom".to_owned()]).unwrap();
+    let members = previews
+        .get("labelled@chatroom")
+        .expect("the room has a roster and room metadata");
+    let label_of = |username: &str| {
+        members
+            .iter()
+            .find(|m| m.username == username)
+            .map(|m| m.label.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(label_of("with_remark"), "Remark A", "a remark outranks the nickname");
+    assert_eq!(label_of("nick_only"), "Nickname B", "without a remark the nickname is used");
+}
+
+#[test]
+fn avatar_roster_dedups_a_name_two_member_rows_share_even_when_not_adjacent() {
+    let _counters = counter_test_guard();
+    // The roster loop no longer sorts by username, so the same name can arrive
+    // from two member ids with other names in between. Counting it twice makes
+    // the room's roster longer than its display list, and the membership check
+    // then throws the whole room away — a group loses its avatar because of a
+    // duplicate row it cannot even see.
+    let d = fixture();
+    let c = Connection::open(d.path().join("account/db_storage/contact/contact.db")).unwrap();
+    c.execute(
+        "INSERT INTO chat_room VALUES(800,'dupes@chatroom','peer',X'')",
+        [],
+    )
+    .unwrap();
+    // Three member rows, two of which resolve to the same username, listed so
+    // that the repeated pair is separated by the third name. The id order also
+    // decides the avatar faces, so the repeat must not push a name out.
+    c.execute(
+        "INSERT INTO contact VALUES(8001,'alpha','Alpha','','',1)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO contact VALUES(8003,'shared','Shared','','',1)",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO contact VALUES(8002,'shared','Shared','','',1)",
+        [],
+    )
+    .unwrap();
+    for id in [8001, 8002, 8003] {
+        c.execute("INSERT INTO chatroom_member VALUES(800,?1)", [id])
+            .unwrap();
+    }
+    drop(c);
+    let r = reader(d.path());
+    let previews = r.group_avatar_members(&["dupes@chatroom".to_owned()]).unwrap();
+    let members = previews
+        .get("dupes@chatroom")
+        .expect("a duplicate member row must not drop the room");
+    let names: Vec<&str> = members.iter().map(|m| m.username.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "shared"], "each name appears once, in member id order");
+}
+
+#[test]
+fn avatar_roster_is_cached_per_generation_and_room_set() {
+    let _counters = counter_test_guard();
+    // `thread_summaries` calls this once per catalog page and every page re-asks
+    // about the same rooms, so within one snapshot the answer is reused — and
+    // the reused answer must be the same one a fresh read produces.
+    let d = fixture();
+    let r = reader(d.path());
+    let rooms = vec!["room@chatroom".to_owned()];
+
+    let before_scan = wechat_profile::AVATAR_ROSTER_SCAN.load(std::sync::atomic::Ordering::Relaxed);
+    let before_hit = wechat_profile::AVATAR_ROSTER_HIT.load(std::sync::atomic::Ordering::Relaxed);
+    let first = r.group_avatar_members(&rooms).unwrap();
+    let second = r.group_avatar_members(&rooms).unwrap();
+    let third = r.group_avatar_members(&rooms).unwrap();
+
+    assert_eq!(
+        serde_json::to_value(&first).unwrap(),
+        serde_json::to_value(&second).unwrap(),
+        "a cached roster must equal the one just read"
+    );
+    assert_eq!(
+        serde_json::to_value(&second).unwrap(),
+        serde_json::to_value(&third).unwrap()
+    );
+    let scans = wechat_profile::AVATAR_ROSTER_SCAN.load(std::sync::atomic::Ordering::Relaxed) - before_scan;
+    let hits = wechat_profile::AVATAR_ROSTER_HIT.load(std::sync::atomic::Ordering::Relaxed) - before_hit;
+    assert_eq!(scans, 1, "three reads must scan once, not {scans} times");
+    assert_eq!(hits, 2, "the two later reads must come from the cache");
+
+    // A different room set is a different answer, not a stale one.
+    let other = r.group_avatar_members(&["self".to_owned()]).unwrap();
+    assert!(other.is_empty(), "a non-group names nothing on the roster");
+    let after_other = r.group_avatar_members(&rooms).unwrap();
+    assert_eq!(
+        serde_json::to_value(&first).unwrap(),
+        serde_json::to_value(&after_other).unwrap(),
+        "an interleaved room set must not disturb the first one"
+    );
+}
+
+#[test]
+fn avatar_roster_cache_reuses_rooms_across_different_pages() {
+    let _counters = counter_test_guard();
+    // Pages do not share one exact room set, so the cache must work room by room.
+    // A page that overlaps an earlier one reuses the rooms it already has and
+    // reads only the new ones — and must still return both halves.
+    let d = fixture();
+    let c = Connection::open(d.path().join("account/db_storage/contact/contact.db")).unwrap();
+    // Each room names exactly the one member on its roster, so the size check
+    // passes and the roster is reported.
+    for (id, room, member) in [
+        (910, "alpha@chatroom", "peer"),
+        (920, "beta@chatroom", "self"),
+    ] {
+        let member_id: i64 = if member == "peer" { 2 } else { 1 };
+        c.execute(
+            "INSERT INTO chat_room VALUES(?1,?2,'peer',?3)",
+            params![id, room, room_displays_bytes(&[member])],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chatroom_member VALUES(?1,?2)",
+            params![id, member_id],
+        )
+        .unwrap();
+    }
+    drop(c);
+    let r = reader(d.path());
+
+    let first = r
+        .group_avatar_members(&["alpha@chatroom".to_owned()])
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    let scans_after_first = wechat_profile::AVATAR_ROSTER_SCAN
+        .load(std::sync::atomic::Ordering::Relaxed);
+
+    // Overlaps on alpha and adds beta: alpha must come from the cache, so exactly
+    // one more scan happens and both rooms come back.
+    let both = r
+        .group_avatar_members(&["alpha@chatroom".to_owned(), "beta@chatroom".to_owned()])
+        .unwrap();
+    let scans_after_both = wechat_profile::AVATAR_ROSTER_SCAN
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        scans_after_both - scans_after_first,
+        1,
+        "an overlapping page must read only the room it lacks"
+    );
+    assert_eq!(both.len(), 2, "both halves belong in the answer");
+    assert_eq!(
+        serde_json::to_value(&first["alpha@chatroom"]).unwrap(),
+        serde_json::to_value(&both["alpha@chatroom"]).unwrap(),
+        "the reused half must equal the original read"
+    );
+
+    // A page with nothing new reads nothing and still returns both rooms.
+    let again = r
+        .group_avatar_members(&["alpha@chatroom".to_owned(), "beta@chatroom".to_owned()])
+        .unwrap();
+    let scans_after_again = wechat_profile::AVATAR_ROSTER_SCAN
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(scans_after_again, scans_after_both, "fully cached: no scan");
+    assert_eq!(again.len(), 2);
+}
+
+#[test]
+fn avatar_roster_cache_does_not_outlive_its_reader() {
+    let _counters = counter_test_guard();
+    // The cache is only correct because a reader holds one snapshot. A profile
+    // that changed produces a new reader, and that reader must read its own
+    // snapshot rather than inherit the previous one's faces.
+    let d = fixture();
+    let rooms = vec!["room@chatroom".to_owned()];
+    let before = reader(d.path())
+        .group_avatar_members(&rooms)
+        .unwrap();
+    let before_names: Vec<String> = before["room@chatroom"]
+        .iter()
+        .map(|m| m.username.clone())
+        .collect();
+    assert_eq!(before_names, vec!["peer".to_owned()]);
+
+    // Replace the room's roster with a different person.
+    let c = Connection::open(d.path().join("account/db_storage/contact/contact.db")).unwrap();
+    c.execute(
+        "INSERT INTO contact VALUES(4,'newcomer','Newcomer','','',1)",
+        [],
+    )
+    .unwrap();
+    c.execute("DELETE FROM chatroom_member WHERE room_id=3", [])
+        .unwrap();
+    c.execute("INSERT INTO chatroom_member VALUES(3,4)", []).unwrap();
+    c.execute(
+        "UPDATE chat_room SET ext_buffer=?1 WHERE id=3",
+        [room_displays_bytes(&["newcomer"])],
+    )
+    .unwrap();
+    drop(c);
+
+    let after = reader(d.path())
+        .group_avatar_members(&rooms)
+        .unwrap();
+    let after_names: Vec<String> = after["room@chatroom"]
+        .iter()
+        .map(|m| m.username.clone())
+        .collect();
+    assert_eq!(
+        after_names,
+        vec!["newcomer".to_owned()],
+        "a new reader must show the new snapshot's roster, not the old reader's"
+    );
+}
+
+#[test]
+fn avatar_roster_counts_the_room_from_distinct_names_not_rows() {
+    let _counters = counter_test_guard();
+    // A room whose display list agrees with its distinct member names must keep
+    // its avatar when the roster holds an extra row for one of them. The
+    // membership check compares `displays.len()` with the distinct-name count;
+    // counting rows instead makes the room look inconsistent and it disappears.
+    let d = fixture();
+    let c = Connection::open(d.path().join("account/db_storage/contact/contact.db")).unwrap();
+    c.execute(
+        "INSERT INTO chat_room VALUES(900,'counted@chatroom','peer',?1)",
+        [room_displays_bytes(&["alpha", "shared"])],
+    )
+    .unwrap();
+    for (id, username) in [(9001, "alpha"), (9002, "shared"), (9003, "shared")] {
+        c.execute(
+            &format!("INSERT INTO contact VALUES({id},'{username}','{username}','','',1)"),
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO chatroom_member VALUES(900,?1)", [id])
+            .unwrap();
+    }
+    drop(c);
+    let r = reader(d.path());
+    let previews = r.group_avatar_members(&["counted@chatroom".to_owned()]).unwrap();
+    let members = previews
+        .get("counted@chatroom")
+        .expect("the room resolves through chat_room with a parsed display list");
+    // The display list holds two names, so the roster check passes only when the
+    // duplicate row is collapsed first. Both faces must come back.
+    assert_eq!(members.len(), 2, "distinct names, not roster rows");
+    let names: Vec<&str> = members.iter().map(|m| m.username.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "shared"]);
+}
+
+#[test]
+fn avatar_roster_accepts_a_room_whose_members_changed_but_whose_count_did_not() {
+    let _counters = counter_test_guard();
+    // The display list and the roster hold the same number of people but not the
+    // same people. The call reports the room's faces rather than hiding it: an
+    // avatar that may be stale is preferred to a room with no avatar at all.
+    let d = fixture();
+    let c = Connection::open(d.path().join("account/db_storage/contact/contact.db")).unwrap();
+    c.execute(
+        "INSERT INTO chat_room VALUES(600,'renamed@chatroom','peer',?1)",
+        [room_displays_bytes(&["gone"])],
+    )
+    .unwrap();
+    for (id, username) in [(6001, "here")] {
+        c.execute(
+            &format!("INSERT INTO contact VALUES({id},'{username}','{username}','','',1)"),
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO chatroom_member VALUES(600,?1)", [id])
+            .unwrap();
+    }
+    drop(c);
+    let r = reader(d.path());
+    let previews = r.group_avatar_members(&["renamed@chatroom".to_owned()]).unwrap();
+    let members = previews
+        .get("renamed@chatroom")
+        .expect("a room whose roster size matches its display list keeps its avatar");
+    let names: Vec<&str> = members.iter().map(|m| m.username.as_str()).collect();
+    assert_eq!(names, vec!["here"], "the roster's members are reported as they are");
+}
+
+/// Build the `ext_buffer` protobuf a room carries: one field-1 entry per member,
+/// and inside it field 1 is the username with field 2 the display name.
+fn room_displays_bytes(names: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for name in names {
+        let mut entry = Vec::new();
+        // field 1 (username), wire type 2
+        entry.push(0x0A);
+        entry.push(name.len() as u8);
+        entry.extend_from_slice(name.as_bytes());
+        // field 2 (display name), wire type 2
+        entry.push(0x12);
+        entry.push(name.len() as u8);
+        entry.extend_from_slice(name.as_bytes());
+        out.push(0x0A);
+        out.push(entry.len() as u8);
+        out.extend_from_slice(&entry);
+    }
+    out
 }
 
 #[test]
@@ -1367,4 +1743,83 @@ fn multi_term_profile_search_keeps_pagination_and_literal_matching() {
         .unwrap()
         .items
         .is_empty());
+}
+
+/// `label_of` must answer one name the way the whole map would, and must see a
+/// scan performed by `ensure_labels` rather than reading a stale or empty cache.
+#[test]
+fn label_of_matches_the_map_and_sees_an_earlier_ensure() {
+    let d = fixture();
+    let r = reader(d.path());
+    r.ensure_labels().unwrap();
+    for (name, expected) in [("peer", "Work"), ("self", "Me"), ("room@chatroom", "Room")] {
+        assert_eq!(
+            r.label_of(name).as_deref(),
+            Some(expected),
+            "{name} must resolve like the full map does"
+        );
+    }
+    assert_eq!(r.label_of("nobody"), None);
+    // Agrees with the map for every key it holds.
+    let all = r.labels().unwrap();
+    for (name, label) in all.iter() {
+        assert_eq!(r.label_of(name).as_deref(), Some(label.as_str()));
+    }
+}
+
+/// Reading the same contact labels twice must scan the table once. Without the
+/// generation-keyed cache this asserts scan == 2, so it fails if the cache is
+/// removed rather than only if it is wrong.
+#[test]
+fn repeated_label_reads_scan_contact_once_per_generation() {
+    let _counters = counter_test_guard();
+    use std::sync::atomic::Ordering;
+    let d = fixture();
+    let r = reader(d.path());
+    let before_scan = wechat_profile::LABELS_SCAN.load(Ordering::Relaxed);
+    let before_hit = wechat_profile::LABELS_HIT.load(Ordering::Relaxed);
+
+    let first = r.labels().unwrap();
+    let second = r.labels().unwrap();
+    let third = r.labels().unwrap();
+
+    assert_eq!(first, second);
+    assert_eq!(second, third);
+    let scans = wechat_profile::LABELS_SCAN.load(Ordering::Relaxed) - before_scan;
+    let hits = wechat_profile::LABELS_HIT.load(Ordering::Relaxed) - before_hit;
+    assert_eq!(scans, 1, "three reads must scan once, not {scans} times");
+    assert_eq!(hits, 2, "the two later reads must come from the cache");
+}
+
+/// The batched lookup must agree row-for-row with the single-row form, and a
+/// name the snapshot does not hold must be absent rather than an error — the
+/// caller treats that exactly like the single-row `NotCached`.
+#[test]
+fn batched_contact_lookup_matches_single_row_reads() {
+    let d = fixture();
+    let r = reader(d.path());
+    let wanted: Vec<String> = vec!["peer".into(), "room@chatroom".into(), "self".into()];
+
+    let batch = r.contacts_by_usernames(&wanted).unwrap();
+    assert_eq!(batch.len(), 3);
+    for name in &wanted {
+        let single = r.contact(name).unwrap();
+        let from_batch = batch.get(name).expect("batch must carry every present name");
+        assert_eq!(single.username, from_batch.username);
+        assert_eq!(single.nickname, from_batch.nickname);
+        assert_eq!(single.remark, from_batch.remark);
+        assert_eq!(single.alias, from_batch.alias);
+        assert_eq!(single.local_type, from_batch.local_type);
+        assert_eq!(single.local_id, from_batch.local_id);
+        // Raw fields carry flags and buffers that callers read directly.
+        assert_eq!(single.raw_fields, from_batch.raw_fields);
+    }
+
+    // A missing name is omitted, and the empty request stays empty.
+    let with_missing = r
+        .contacts_by_usernames(&["peer".into(), "absent-user".into()])
+        .unwrap();
+    assert_eq!(with_missing.len(), 1);
+    assert!(with_missing.contains_key("peer"));
+    assert!(r.contacts_by_usernames(&[]).unwrap().is_empty());
 }

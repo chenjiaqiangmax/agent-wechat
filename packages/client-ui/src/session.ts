@@ -214,6 +214,14 @@ export function pause(
     signal.addEventListener("abort", done, { once: true });
   });
 }
+/// At most one contact-catalog invalidation per this window.
+const CATALOG_INVALIDATE_MS = 30_000;
+/// A metadata sync emits one `metadata.changed` per finished receipt, so a burst
+/// would otherwise re-read the whole address book once per receipt. Threads still
+/// refresh every time; only the catalog read waits for this window to pass.
+const CATALOG_REFRESH_MIN_MS = 5_000;
+const MAX_REFRESH_RESTARTS = 1;
+
 export async function inventory<T>(
   read: (cursor?: string) => Promise<NativePage<T>>,
 ): Promise<{ items: T[]; cursor: string }> {
@@ -296,6 +304,11 @@ export class HubSession {
   private accountRequest = 0;
   private accountsCheckedAt = -Infinity;
   private catalogRequest = 0;
+  /// When the catalog last started a read that included it, and the timer that
+  /// lands the read a throttled burst still owes.
+  private catalogRefreshedAt = 0;
+  private catalogCatchUp?: ReturnType<typeof setTimeout>;
+  private readonly catalogRefreshMinMs: number;
   private conversationRefresh?: {
     account: string;
     generation: number;
@@ -306,11 +319,22 @@ export class HubSession {
     promise: Promise<void>;
   };
   private detailsRequest = 0;
+  /** Ticket for the catalog read in flight; separate from the invalidation counter. */
+  private catalogRequestId = 0;
+  /** When the contact catalog was last invalidated, so sync progress cannot
+  /// drop it on every event. */
+  private catalogInvalidatedAt = 0;
   private threadRequests = new Map<string, number>();
+  /// Nested `refresh` restarts currently in flight, so a busy account cannot
+  /// keep the catalog load in a permanent restart loop.
+  private refreshRestarts = 0;
   private interactionReads = new Set<string>();
   private catalogFlight: {
     account: string;
     generation: number;
+    /** Invalidation counter this flight was started against. */
+    invalidated: number;
+    /** This flight's own ticket. */
     request: number;
     promise: Promise<void>;
   } | null = null;
@@ -344,12 +368,15 @@ export class HubSession {
     cache?: BrowserCache,
     now: () => number = Date.now,
     initialAccounts?: Account[],
+    /// Catalog refresh window for `metadata.changed` bursts. Tests shorten it.
+    catalogRefreshMinMs = CATALOG_REFRESH_MIN_MS,
   ) {
     this.client = client;
     this.contactQueries = new ContactQueries(client);
     this.receipts = receipts;
     this.cache = cache;
     this.now = now;
+    this.catalogRefreshMinMs = catalogRefreshMinMs;
     if (initialAccounts) {
       this.value.accounts = initialAccounts;
       this.accountsCheckedAt = this.now();
@@ -463,6 +490,7 @@ export class HubSession {
     this.threadGeneration++;
     this.stream?.abort();
     this.historyRequest?.abort();
+    this.clearCatalogCatchUp();
     this.contactQueries.reset(null);
     this.publish(initial());
     this.stopped = true;
@@ -1110,18 +1138,27 @@ export class HubSession {
     }
   }
   private loadCatalog(account: string, generation: number): Promise<void> {
+    // `request` is this flight's own ticket; `detailsRequest` is what invalidates
+    // it. They were the same number until this flight bumped it in the same
+    // breath it compared against it, so the reuse check could never hold and
+    // every refresh re-read the whole address book.
     if (
       this.catalogFlight?.account === account &&
       this.catalogFlight.generation === generation &&
-      this.catalogFlight.request === this.detailsRequest
+      this.catalogFlight.invalidated === this.detailsRequest
     )
       return this.catalogFlight.promise;
-    const request = ++this.detailsRequest;
+    const request = ++this.catalogRequestId;
+    const invalidated = this.detailsRequest;
     const applyPrivacy = this.contactQueries.captureCatalog(account);
     const promise = (async () => {
       const [contacts, capabilities, accounts] = await Promise.all([
+        // The catalog backs the conversation list, name lookups and member
+        // pickers — all of which want friends. `unknown` rows are local-history
+        // strangers surfaced only by search, which queries them on demand with a
+        // narrow page. Reading them here made every refresh walk ~18k rows.
         inventory((cursor) =>
-          this.client.contacts(account, { cursor, limit: 200, relation: "all" }),
+          this.client.contacts(account, { cursor, limit: 200, relation: "friend" }),
         ),
         this.client.capabilities(account),
         this.now() - this.accountsCheckedAt < 5000
@@ -1130,7 +1167,14 @@ export class HubSession {
       ]);
       if (
         this.current(account, generation) &&
-        request === this.detailsRequest
+        // `request` is this flight's own ticket (catalogRequestId); the expiry
+        // counter is `detailsRequest`. Comparing against the wrong one meant the
+        // answer was fetched on every refresh and then thrown away — contacts and
+        // capabilities stayed at their initial values, which left attachments,
+        // mentions and stickers disabled because the composer saw an empty
+        // capability set.
+        request === this.catalogRequestId &&
+        invalidated === this.detailsRequest
       ) {
         this.acceptAccounts(
           accounts.items.filter(
@@ -1148,7 +1192,7 @@ export class HubSession {
     })().finally(() => {
       if (this.catalogFlight?.promise === promise) this.catalogFlight = null;
     });
-    this.catalogFlight = { account, generation, request, promise };
+    this.catalogFlight = { account, generation, invalidated, request, promise };
     return promise;
   }
   async refresh(
@@ -1167,14 +1211,24 @@ export class HubSession {
     if (this.current(account, generation) && request === this.catalogRequest) {
       // A point read begun during this inventory may carry a newer setting.
       // Restart at page one instead of splicing it into an older page order.
+      // A busy account touches thread requests continuously, so restart at most
+      // once: an unbounded restart never converges and spends the session
+      // re-reading the catalog instead of doing anything else.
       if (
+        this.refreshRestarts < MAX_REFRESH_RESTARTS &&
         threads.items.some(
           (thread) =>
             revisions.get(JSON.stringify([account, thread.id])) !==
             this.threadRequests.get(JSON.stringify([account, thread.id])),
         )
-      )
-        return this.refresh(account, generation, catalog);
+      ) {
+        this.refreshRestarts += 1;
+        try {
+          return await this.refresh(account, generation, catalog);
+        } finally {
+          this.refreshRestarts -= 1;
+        }
+      }
       this.publish({ threads: threads.items });
       this.persist();
     }
@@ -1234,9 +1288,16 @@ export class HubSession {
         const groups = [...work.groups];
         work.groups.clear();
         const before = this.catalogRequest;
+        const restartsBefore = this.refreshRestarts;
         await this.refresh(account, generation, withCatalog);
         if (!this.current(account, generation)) return;
-        if (this.catalogRequest !== before + 1) work.again = true;
+        // `refresh` takes its own ticket, so one advance is the call itself and a
+        // second means it restarted. Any further advance was somebody else
+        // invalidating while this pass ran, and only that is a reason to pass
+        // again: counting our own ticket as a change made this loop rerun on
+        // every pass and spend the session re-reading the catalog.
+        if (this.catalogRequest !== before + 1 + (this.refreshRestarts - restartsBefore))
+          work.again = true;
         if (!withCatalog && groups.includes(this.value.selected ?? ""))
           await this.refreshGroup(
             account,
@@ -1398,7 +1459,20 @@ export class HubSession {
       (event.kind === "projection.blocked" && event.data.stream === "contact");
     if (contactsMayHaveChanged && !this.contactQueries.denied(account)) {
       this.contactQueries.invalidateAccount(account);
-      this.detailsRequest++;
+      // Contact sync reports progress continuously, and every one of these events
+      // used to drop the catalog cache so the next refresh re-read the whole
+      // address book. On a large account that read takes minutes, during which
+      // more events arrive and drop it again — the catalog never landed and the
+      // UI stayed busy re-reading it. Coalesce: at most one invalidation per
+      // window, and never while a full catalog read is already running.
+      const now = this.now();
+      if (
+        now - this.catalogInvalidatedAt >= CATALOG_INVALIDATE_MS &&
+        this.catalogFlight === undefined
+      ) {
+        this.catalogInvalidatedAt = now;
+        this.detailsRequest++;
+      }
     }
     if (event.kind === "account.settings_updated")
       for (const listener of this.settingsListeners) listener(account);
@@ -1461,15 +1535,52 @@ export class HubSession {
         if (this.current(account, generation))
           this.publish({ error: readableError(error) });
       });
-    } else if (
-      ["contact.updated", "contacts.updated"].includes(event.kind) ||
-      (event.kind === "metadata.changed" && event.data.kind !== "avatar")
-    ) {
+    } else if (["contact.updated", "contacts.updated"].includes(event.kind)) {
+      // A change the operator made or received directly: land it now.
       await this.refreshConversations(account, true);
+    } else if (event.kind === "metadata.changed" && event.data.kind !== "avatar") {
+      // One metadata sync fires this per finished receipt. Threads are cheap and
+      // stay live; the catalog wait keeps a burst from re-reading the whole
+      // address book once per receipt.
+      await this.refreshConversations(account, this.takeCatalogSlot(account, generation));
     } else if (event.kind === "sync.completed") {
       await this.refreshConversations(account);
     }
     // Push hints and control diagnostics carry no conversation content.
+  }
+  /// Whether this refresh may include the catalog, and the timer that lands the
+  /// read a throttled burst still owes.
+  ///
+  /// A burst of `metadata.changed` events must not re-read the address book once
+  /// per event, but the last event of a burst must not be dropped either: a
+  /// throttled call arms a timer that refreshes the catalog once the window has
+  /// passed. The timer only covers the current account and generation.
+  private takeCatalogSlot(account: string, generation: number): boolean {
+    const now = this.now();
+    if (now - this.catalogRefreshedAt >= this.catalogRefreshMinMs) {
+      this.catalogRefreshedAt = now;
+      this.clearCatalogCatchUp();
+      return true;
+    }
+    if (!this.catalogCatchUp) {
+      const wait = this.catalogRefreshMinMs - (now - this.catalogRefreshedAt);
+      this.catalogCatchUp = setTimeout(() => {
+        this.catalogCatchUp = undefined;
+        if (!this.current(account, generation)) return;
+        this.catalogRefreshedAt = this.now();
+        void this.refreshConversations(account, true).catch((error) => {
+          if (this.current(account, generation))
+            this.publish({ error: readableError(error) });
+        });
+      }, Math.max(0, wait));
+    }
+    return false;
+  }
+  private clearCatalogCatchUp(): void {
+    if (this.catalogCatchUp) {
+      clearTimeout(this.catalogCatchUp);
+      this.catalogCatchUp = undefined;
+    }
   }
   private async recover(account: string, generation: number): Promise<void> {
     this.contactQueries.invalidateAccount(account);

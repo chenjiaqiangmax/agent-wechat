@@ -2693,7 +2693,7 @@ mod tests {
             store.put_runtime("a", "kept", b"value").unwrap();
             store
                 .control("a", |db| {
-                    db.execute_batch("DROP TABLE retired_keys;PRAGMA user_version=14;")?;
+                    db.execute_batch("DROP TABLE retired_keys;DROP TABLE broadcast_tasks;PRAGMA user_version=14;")?;
                     Ok(())
                 })
                 .unwrap();

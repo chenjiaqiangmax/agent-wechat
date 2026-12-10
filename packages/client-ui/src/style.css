@@ -1527,3 +1527,562 @@ h1 {
     font-size: 10px;
   }
 }
+
+/* Scheduled group messages. Its own screen: a table of tasks and one editor
+   dialog, deliberately outside the settings modal so a task never shares a
+   field with a global preference. */
+.cowagent-grid {
+  display: grid;
+  gap: 14px;
+  max-width: 720px;
+  margin-bottom: 16px;
+}
+.cowagent-field {
+  display: grid;
+  gap: 6px;
+}
+.cowagent-field > span {
+  font-weight: 600;
+  font-size: 13px;
+}
+.cowagent-field input[type="text"],
+.cowagent-field input[type="password"] {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.cowagent-field em {
+  color: var(--muted);
+  font-size: 12px;
+  font-style: normal;
+}
+.cowagent-key {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.cowagent-key input {
+  flex: 1;
+}
+.cowagent-key button.danger {
+  color: var(--danger, #c0392b);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  padding: 7px 12px;
+  cursor: pointer;
+}
+.cowagent-missing {
+  max-width: 720px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2, var(--surface));
+  font-size: 13px;
+  color: var(--muted);
+}
+.cowagent-missing strong {
+  color: var(--text);
+}
+.cowagent-section {
+  margin: 22px 0 4px;
+  font-size: 15px;
+}
+.cowagent-picked {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 32px;
+  align-items: center;
+}
+.cowagent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 13px;
+  max-width: 100%;
+}
+.cowagent-chip.group {
+  border-color: var(--accent, #2d6cdf);
+}
+.cowagent-chip b {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.cowagent-chip code {
+  color: var(--muted);
+  font-size: 11px;
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cowagent-chip button {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 4px;
+}
+.cowagent-add {
+  display: flex;
+  gap: 8px;
+  margin: 14px 0 10px;
+  max-width: 900px;
+}
+.cowagent-add input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.cowagent-add button {
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+.cowagent-add button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.cowagent-candidates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.cowagent-candidate {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  max-width: 100%;
+}
+.cowagent-candidate:hover {
+  border-color: var(--accent, #2d6cdf);
+}
+.cowagent-candidate.group {
+  background: color-mix(in srgb, var(--accent, #2d6cdf) 8%, var(--surface));
+}
+.cowagent-candidate b {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.cowagent-candidate code {
+  color: var(--muted);
+  font-size: 11px;
+  max-width: 20ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.broadcast-page {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 24px;
+}
+.broadcast-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+.broadcast-head h2 {
+  margin: 0 0 4px;
+  font-size: 20px;
+}
+.broadcast-sub {
+  margin: 0;
+  max-width: 52ch;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.broadcast-empty {
+  color: var(--muted);
+  font-size: 14px;
+}
+.broadcast-error {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--danger, #b42318) 12%, transparent);
+  color: var(--danger, #b42318);
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+.broadcast-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.broadcast-table th {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+}
+.broadcast-table td {
+  padding: 10px;
+  border-bottom: 1px solid color-mix(in oklab, var(--line) 60%, transparent);
+  vertical-align: top;
+}
+.broadcast-table tr.disabled td {
+  opacity: 0.55;
+}
+.broadcast-content {
+  max-width: 280px;
+}
+.broadcast-content span {
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.broadcast-attach {
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.broadcast-actions {
+  display: flex;
+  gap: 6px;
+  white-space: nowrap;
+}
+.broadcast-actions button,
+.broadcast-attachment button,
+.broadcast-field button {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.broadcast-actions button:hover,
+.broadcast-field button:hover {
+  background: var(--accent);
+}
+.broadcast-actions .danger {
+  color: var(--danger, #b42318);
+}
+.chip {
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.chip.on {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.broadcast-table .ok {
+  color: var(--ink);
+  font-weight: 500;
+}
+.broadcast-table .bad {
+  color: var(--danger, #b42318);
+}
+.broadcast-table .bad small,
+.broadcast-table .muted {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.broadcast-dialog {
+  max-width: 620px;
+  width: min(620px, 92vw);
+  max-height: min(86vh, 860px);
+  display: flex;
+  flex-direction: column;
+}
+.broadcast-dialog .modal-body {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.broadcast-schedule {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.broadcast-schedule legend {
+  padding: 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.broadcast-schedule label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.broadcast-weekdays {
+  display: flex;
+  gap: 4px;
+}
+.broadcast-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+.broadcast-field.inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.broadcast-field textarea,
+.broadcast-field input[type="search"],
+.broadcast-field input[type="time"],
+.broadcast-schedule select {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+.broadcast-field textarea {
+  resize: vertical;
+  min-height: 90px;
+}
+.broadcast-attachment {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.broadcast-groups-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.broadcast-groups-bar input[type="search"] {
+  flex: 1;
+  min-width: 0;
+}
+.broadcast-groups-bar .chip {
+  white-space: nowrap;
+}
+.broadcast-groups {
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.group-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.group-row:hover {
+  background: var(--accent);
+}
+.group-row.on {
+  background: color-mix(in oklab, var(--accent) 12%, var(--surface));
+}
+.modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+}
+
+/* The log tab: one row per call, opening into the full request and answer. */
+.cowagent-log-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 16px 0;
+}
+.cowagent-calls {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.cowagent-call {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.cowagent-call.failed {
+  border-color: var(--danger, #c0392b);
+}
+.cowagent-call-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  text-align: left;
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+}
+.cowagent-call-head .when {
+  color: var(--muted);
+  font-size: 13px;
+}
+.cowagent-call-head .badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--line);
+}
+.cowagent-call-head .badge.ok {
+  color: #1e7a45;
+  border-color: #1e7a45;
+}
+.cowagent-call-head .badge.failed {
+  color: var(--danger, #c0392b);
+  border-color: var(--danger, #c0392b);
+}
+.cowagent-call-head .badge.source {
+  color: var(--muted);
+}
+.cowagent-call-head .ms {
+  font-size: 12px;
+  color: var(--muted);
+}
+.cowagent-call-head .thread {
+  font-size: 11px;
+  color: var(--muted);
+  max-width: 30ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cowagent-call-head .chevron {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--accent, #2d6cdf);
+}
+.cowagent-call-body {
+  padding: 0 12px 12px;
+  display: grid;
+  gap: 10px;
+}
+.cowagent-call-body .field {
+  display: grid;
+  gap: 4px;
+}
+.cowagent-call-body b {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 600;
+}
+/* A long reply or a stack-trace error stays inside its row and scrolls. */
+.cowagent-call-body pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--bg, rgba(127,127,127,0.08));
+  border-radius: 6px;
+  font-size: 12px;
+}
+.cowagent-call-body .field.error pre {
+  color: var(--danger, #c0392b);
+}
+.cowagent-more {
+  margin-top: 12px;
+}
+/* The test button and what it last answered. */
+.cowagent-test {
+  display: grid;
+  gap: 8px;
+  margin: 16px 0;
+}
+.cowagent-test em {
+  color: var(--muted);
+  font-size: 12px;
+  font-style: normal;
+}
+.cowagent-test-result {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.cowagent-test-result.ok {
+  border-color: #1e7a45;
+}
+.cowagent-test-result.failed {
+  border-color: var(--danger, #c0392b);
+}
+.cowagent-test-result strong {
+  font-size: 13px;
+}
+.cowagent-test-result pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--bg, rgba(127,127,127,0.08));
+  border-radius: 6px;
+  font-size: 12px;
+}
+.cowagent-test-result pre.error {
+  color: var(--danger, #c0392b);
+}

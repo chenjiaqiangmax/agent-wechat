@@ -10,6 +10,8 @@ const STREAM_CHUNK_BYTES: usize = 128 * 1024;
 const STREAM_CREDITS: usize = 8;
 const MAX_ACTIVE_REQUESTS: usize = 64;
 const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
+/// Bodies up to this size are sent as one buffer instead of a file stream.
+const INLINE_BODY_BYTES: usize = 1024 * 1024;
 const FRAME_DATA: u8 = 0;
 const FRAME_END: u8 = 1;
 const FRAME_ERROR: u8 = 2;
@@ -120,6 +122,15 @@ pub async fn http_body_begin(state: State<'_, Desktop>, id: String) -> Result<()
     );
     Ok(())
 }
+/// Read a just-written upload back from the start, whatever the handle offset is.
+async fn read_upload(file: &mut tokio::fs::File, length: usize) -> Result<Vec<u8>, std::io::Error> {
+    use tokio::io::AsyncReadExt;
+    file.rewind().await?;
+    let mut bytes = vec![0u8; length];
+    file.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
 fn parse_upload_chunk<'a>(
     id_header: Option<&'a HeaderValue>,
     body: &'a tauri::ipc::InvokeBody,
@@ -198,6 +209,10 @@ pub async fn http_request(
 ) -> Result<Head, String> {
     request_id(&request.id).map_err(|_| "Invalid request identity")?;
     request_path(&request.path).map_err(|_| "Invalid API path")?;
+    // Take any upload this request owns up front, so no early return below can
+    // leave the slot behind: eight leaked slots would make every request with a
+    // body fail with "Too many active uploads" until the app restarts.
+    let mut uploaded = state.uploads.lock().await.remove(&request.id);
     if !matches!(
         request.method.as_str(),
         "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
@@ -226,7 +241,6 @@ pub async fn http_request(
         )
         .bearer_auth(active.key.as_str());
     let mut builder = forward_headers(builder, &request.headers);
-    let mut uploaded = state.uploads.lock().await.remove(&request.id);
     if request.body {
         let upload = uploaded.as_mut().ok_or("Upload was cancelled")?;
         upload
@@ -234,17 +248,28 @@ pub async fn http_request(
             .flush()
             .await
             .map_err(|_| "Cannot prepare upload")?;
-        upload
-            .file
-            .rewind()
-            .await
-            .map_err(|_| "Cannot prepare upload")?;
-        let file = upload
-            .file
-            .try_clone()
-            .await
-            .map_err(|_| "Cannot prepare upload")?;
-        builder = builder.body(reqwest::Body::wrap_stream(ReaderStream::new(file)));
+        // A small body goes out as one buffer. The streaming path below stays for
+        // attachments, but the JSON a UI action sends is a few hundred bytes, and
+        // sending it through a shared-offset file handle is what left these
+        // requests waiting until the client timed out.
+        if upload.length <= INLINE_BODY_BYTES {
+            let bytes = read_upload(&mut upload.file, upload.length)
+                .await
+                .map_err(|_| "Cannot prepare upload")?;
+            builder = builder.body(bytes);
+        } else {
+            upload
+                .file
+                .rewind()
+                .await
+                .map_err(|_| "Cannot prepare upload")?;
+            let file = upload
+                .file
+                .try_clone()
+                .await
+                .map_err(|_| "Cannot prepare upload")?;
+            builder = builder.body(reqwest::Body::wrap_stream(ReaderStream::new(file)));
+        }
     } else if uploaded.is_some() {
         return Err("Unexpected request body".into());
     }

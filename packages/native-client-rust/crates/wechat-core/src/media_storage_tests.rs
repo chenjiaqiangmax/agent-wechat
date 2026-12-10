@@ -166,7 +166,7 @@ fn downgrade_to_embedded_payloads(dir: &tempfile::TempDir) {
         let _ = cleared;
     }
     db.execute_batch(
-        "UPDATE media_assets SET profile_key=NULL;ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE contact_mutations;DROP TABLE retired_keys;PRAGMA user_version=12;",
+        "UPDATE media_assets SET profile_key=NULL;ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE contact_mutations;DROP TABLE retired_keys;DROP TABLE broadcast_tasks;PRAGMA user_version=12;",
     )
     .unwrap();
 }
@@ -337,6 +337,52 @@ fn media_without_a_profile_location_keeps_one_encrypted_file_and_a_deleted_file_
     assert_eq!(core.maintain_media_storage("one").unwrap()["sweptFiles"], 0);
 }
 
+/// A cached preview is what the client gets: the seeding path puts bytes in the
+/// cache that no encoder on this machine would produce, so seeing them come back
+/// proves the source was not read and decoded again.
+#[test]
+fn a_cached_preview_is_served_without_reading_the_source_again() {
+    let (dir, core) = profile_core();
+    // A sticker asset is the cheapest image-shaped record to stand up here: the
+    // preview branch keys off the asset's own advertised digests, not off the
+    // kind, so the same code path is exercised.
+    let image = b"synthetic image bytes";
+    sidecar_asset(&core, "sticker", image);
+    let original = core.media_content("one", "sticker").unwrap();
+
+    // Rewrite the asset so it advertises a preview of this source, then seed the
+    // cache under the key those digests produce.
+    let mut asset = core.media_asset("one", "sticker").unwrap();
+    let source_sha256 = original.sha256.clone();
+    let preview_sha256 = "c".repeat(64);
+    asset.preview = Some(crate::MediaImagePreview {
+        source_sha256: source_sha256.clone(),
+        content_type: "image/jpeg".into(),
+        byte_length: 5,
+        sha256: preview_sha256.clone(),
+        filename: "sticker.jpg".into(),
+        content_url: String::new(),
+    });
+    core.store
+        .save_media_asset("one", "sticker", &serde_json::to_value(&asset).unwrap(), None)
+        .unwrap();
+    core.shared.preview_bytes.remember(
+        format!("3:one:sticker:{source_sha256}:{preview_sha256}"),
+        crate::media::CachedPreview {
+            bytes: std::sync::Arc::new(b"SYNTH".to_vec()),
+            content_type: "image/jpeg".into(),
+            sha256: preview_sha256.clone(),
+        },
+        |preview| preview.bytes.len(),
+    );
+
+    let served = core.media_preview_content("one", "sticker").unwrap();
+    assert_eq!(&served.bytes, b"SYNTH");
+    assert_eq!(served.sha256, preview_sha256);
+    assert_eq!(served.source_sha256.as_deref(), Some(source_sha256.as_str()));
+    drop(dir);
+}
+
 #[test]
 fn earlier_database_payloads_load_unchanged_then_move_to_files_or_the_profile() {
     let (dir, core) = profile_core();
@@ -370,7 +416,8 @@ fn earlier_database_payloads_load_unchanged_then_move_to_files_or_the_profile() 
     let version: i64 = control(&dir)
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    // The downgrade leaves a V012 database; reopening migrates it to current.
+    assert_eq!(version, 16);
     let check = |core: &Core| {
         for (asset, bytes) in &cached {
             assert_eq!(&core.media_content("one", &asset.id).unwrap().bytes, bytes);
@@ -532,6 +579,13 @@ fn files_that_nothing_refers_to_are_removed_and_others_are_left_alone() {
     );
 }
 
+/// Put `bytes` into the profile the way a real cached attachment is stored, so
+/// the file lookup answers instead of falling back to a private copy.
+fn seed_profile_file(core: &Arc<Core>, name: &str, bytes: &[u8]) {
+    let (location, keys) = core.profile_location_keys("one").unwrap();
+    wechat_profile::seed_cached_file_for_test(&location, &keys, name, bytes, "2024-01").unwrap();
+}
+
 #[test]
 fn a_sent_file_is_read_back_from_the_profile_and_its_upload_is_then_released() {
     let (dir, core) = profile_core();
@@ -566,6 +620,7 @@ fn a_sent_file_is_read_back_from_the_profile_and_its_upload_is_then_released() {
         width: None,
         height: None,
     });
+    seed_profile_file(&core, "report.txt", &bytes);
     tests::plan_job(&core, "send", &plan);
     let mut row = core.store.media_job("one", "send").unwrap();
     row.state = "accepted".into();

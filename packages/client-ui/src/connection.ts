@@ -12,6 +12,7 @@ import { LoginAttempt, type SavedLogin } from "./login-attempt.ts";
 import { MediaOutbox, type PendingMedia } from "./media-outbox.ts";
 import { AttachmentDrafts } from "./attachment-drafts.ts";
 import { AvatarCache } from "./avatar-cache.ts";
+import { MediaPreviewCache } from "./media-preview-cache.ts";
 import { MediaInbox } from "./media-inbox.ts";
 import { MessageRecall } from "./message-recall.ts";
 import { GroupMutations, validGroupReceipt } from "./group-creation.ts";
@@ -45,6 +46,8 @@ export type Connection = {
   close: () => void;
   avatars: AvatarCache;
   incomingMedia: MediaInbox;
+  /** Saved-sticker artwork, shared by the tray, draft preview and detail cover. */
+  stickers: MediaPreviewCache;
   messageRecall: (message: NativeMessage) => MessageRecall;
   logout: (account: string) => Promise<NativeOperation>;
   clearLogout: (account: string) => void;
@@ -195,10 +198,25 @@ export async function connect(
     persistent,
   );
   const incomingMedia = new MediaInbox(client, persistent);
+  const stickers = new MediaPreviewCache(
+    client,
+    32 * 1024 * 1024,
+    128,
+    persistent,
+    // A Saved sticker is usually an animated GIF or APNG: showing its static
+    // preview would replace the animation. Only wxgf (unrenderable as-is) and a
+    // reduced-motion preference fall back to the preview copy.
+    (asset) =>
+      asset.contentType === "image/x-wxgf" ||
+      globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+        ? "preview"
+        : "original",
+  );
   const stopCache = persistent.onInvalidated((account) => {
     session.invalidateLocalCache(account);
     incomingMedia.clear(account);
     avatars.clear(account);
+    stickers.clear(account);
   });
   const recalls = new Map<string, MessageRecall>();
   const stopSettings = session.onAccountSettings((account) =>
@@ -216,6 +234,7 @@ export async function connect(
     attachmentDrafts.clear(account);
     incomingMedia.clear(account);
     avatars.clear(account);
+    stickers.clear(account);
     media.get(account)?.close();
     media.delete(account);
     callControllers.get(account)?.close();
@@ -312,6 +331,7 @@ export async function connect(
       stopSettings();
       stopMediaInvalidation();
       incomingMedia.close();
+      stickers.close();
       for (const recall of recalls.values()) recall.close();
       for (const pin of pins.values()) pin.close();
       for (const mute of mutes.values()) mute.close();
@@ -337,6 +357,7 @@ export async function connect(
     },
     avatars,
     incomingMedia,
+    stickers,
     messageRecall(message) {
       const key = JSON.stringify([
         message.accountId,

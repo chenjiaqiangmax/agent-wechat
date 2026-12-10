@@ -1,6 +1,7 @@
 import { NativeApiError, type NativeWeChatClient } from "@agent-wechat/shared";
 import type { BrowserCache } from "./browser-cache.ts";
 import { pause } from "./session.ts";
+import { blobPart } from "./blob-part.ts";
 
 export class AvatarCache {
   private client: NativeWeChatClient;
@@ -100,7 +101,7 @@ export class AvatarCache {
           return;
         const blob =
           saved?.blob ??
-          new Blob([new Uint8Array(content!.bytes).buffer], {
+          new Blob([blobPart(content!.bytes)], {
             type: content!.contentType,
           });
         const url = URL.createObjectURL(blob);

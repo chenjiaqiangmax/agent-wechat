@@ -4,6 +4,12 @@ use md5::{Digest, Md5};
 use openssl::symm::{decrypt, encrypt, Cipher};
 use zeroize::Zeroizing;
 
+/// Image types the local sticker caches may hold, matching what a sticker can
+/// be sent as. The identity check (MD5 == id) is what keeps a cache entry bound
+/// to its bytes; the type list only decides which encodings are representable.
+const CACHED_STICKER_TYPES: [&str; 4] =
+    ["image/gif", "image/png", "image/jpeg", "image/webp"];
+
 fn cache_key(uin: u32, username: &str) -> Result<Zeroizing<Vec<u8>>> {
     crate::projection::identity(username)?;
     if uin == 0 {
@@ -32,7 +38,7 @@ fn message_path(month: &str, id: &str) -> Result<String> {
     }
     Ok(format!("cache/{month}/Emoticon/{}/{id}", &id[..2]))
 }
-/// Read an original GIF retained in the official local-month message cache.
+/// Read an original image retained in the official local-month message cache.
 /// Membership and product caches are independent of this chat-rendering copy.
 pub fn read_message_sticker_cache(
     location: &ProfileLocation,
@@ -51,16 +57,18 @@ pub fn read_message_sticker_cache(
     let bytes = decrypt(Cipher::aes_128_cbc(), &key, Some(&key), &encrypted)
         .map_err(|_| ProfileError::InvalidMetadata)?;
     if format!("{:x}", Md5::digest(&bytes)) != id
-        || wechat_media::inspect_image(&bytes)
-            .map_err(|_| ProfileError::InvalidMetadata)?
-            .content_type
-            != "image/gif"
+        || !CACHED_STICKER_TYPES.contains(
+            &wechat_media::inspect_image(&bytes)
+                .map_err(|_| ProfileError::InvalidMetadata)?
+                .content_type
+                .as_str(),
+        )
     {
         return Err(ProfileError::InvalidMetadata);
     }
     Ok(bytes)
 }
-/// Publish one verified outgoing GIF in the native message asset cache. The
+/// Publish one verified outgoing sticker image in the native message asset cache. The
 /// caller records the local calendar month before submission; no Saved or pack
 /// membership/metadata is created. Conflicting existing bytes are preserved.
 pub fn apply_message_sticker_cache(
@@ -76,13 +84,19 @@ pub fn apply_message_sticker_cache(
         return Err(ProfileError::SnapshotRequired);
     }
     let path = message_path(month, id)?;
+    // The cache holds whatever image the message actually carried. It used to
+    // accept GIF only, which made every PNG and JPEG sticker unsendable: the
+    // send path publishes this copy before submitting, so a format it refused
+    // aborted the whole send.
     if bytes.is_empty()
         || bytes.len() > wechat_media::MAX_IMAGE_BYTES
         || format!("{:x}", Md5::digest(bytes)) != id
-        || wechat_media::inspect_image(bytes)
-            .map_err(|_| ProfileError::InvalidMetadata)?
-            .content_type
-            != "image/gif"
+        || !CACHED_STICKER_TYPES.contains(
+            &wechat_media::inspect_image(bytes)
+                .map_err(|_| ProfileError::InvalidMetadata)?
+                .content_type
+                .as_str(),
+        )
     {
         return Err(ProfileError::InvalidMetadata);
     }

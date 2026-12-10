@@ -31,8 +31,15 @@ impl Store {
         if pending {
             bail!("operation_in_progress");
         }
+        let version: i64 = control.pragma_query_value(None, "user_version", |r| r.get(0))?;
         control.close().map_err(|(_, error)| error)?;
-        admission::remember(&mut admitted, &path)?;
+        admission::remember(&mut admitted, &path, version)?;
+        // Drop the cached handle: this account is no longer registered, so nothing
+        // should keep its database open, and a later re-registration must not reuse
+        // a connection that outlived the old registration.
+        if let Ok(mut open) = self.control.lock() {
+            open.remove(account);
+        }
         let tx = registry.transaction()?;
         // Retain profile paths, key references and IDs for recovery and prevent reuse
         // by an old account-scoped token. Only its display alias becomes available.

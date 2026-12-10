@@ -60,6 +60,18 @@ request MoveCustomStickerRequest.position | object, required, rejects unknown fi
 request MoveCustomStickerRequest.position.afterId | string, nullable | Place immediately after this identity; null places the item first.
 request NativeAccountRemovalRequest | object, rejects unknown fields | Request to remove a signed-out account.
 request NativeAccountRemovalRequest.confirmAccountId | string, required | Must repeat the account ID from the URL, to confirm the removal.
+request NativeBroadcastTaskInput | object | What a client sends when it writes a task. The server owns the id, the timestamps, the next slot and the last result, so a client never has to send them and whatever it does send is discarded.
+request NativeBroadcastTaskInput.attachment | object, nullable, default null | MISSING DESCRIPTION
+request NativeBroadcastTaskInput.attachment.kind | string, required | MISSING DESCRIPTION
+request NativeBroadcastTaskInput.attachment.name | string, default  | MISSING DESCRIPTION
+request NativeBroadcastTaskInput.attachment.size | integer, min 0, format uint64, default 0 | MISSING DESCRIPTION
+request NativeBroadcastTaskInput.attachment.sourceId | string, required | MISSING DESCRIPTION
+request NativeBroadcastTaskInput.enabled | boolean, required | MISSING DESCRIPTION
+request NativeBroadcastTaskInput.scheduleKind | string, required | MISSING DESCRIPTION
+request NativeBroadcastTaskInput.targets | array of string, required | MISSING DESCRIPTION
+request NativeBroadcastTaskInput.text | string, default  | MISSING DESCRIPTION
+request NativeBroadcastTaskInput.timeOfDay | string, required | MISSING DESCRIPTION
+request NativeBroadcastTaskInput.weekdays | string, default  | MISSING DESCRIPTION
 request NativeContactRequestAccept | object, rejects unknown fields | Accept the inspected request with optional initial relationship privacy.
 request NativeContactRequestAccept.expectedVersion | string, required | Current request version returned by get/list.
 request NativeContactRequestAccept.privacy | object, nullable, rejects unknown fields | Initial relationship privacy; omission keeps the supported default.
@@ -383,6 +395,66 @@ response NativeAccountRemoval | object | Result of removing an account.
 response NativeAccountRemoval.accountId | string, required | ID of the account that was removed.
 response NativeAccountRemoval.filesRetained | boolean, required | True when the account's local files were kept. They are always kept.
 response NativeAccountRemoval.removed | boolean, required | True when the account was removed.
+response NativeBroadcastRemoval | object | The result of deleting a task that existed.
+response NativeBroadcastRemoval.removed | boolean, required | MISSING DESCRIPTION
+response NativeBroadcastRunResult | object | One manual run: every target with its own outcome.
+response NativeBroadcastRunResult.results | array of object, required | MISSING DESCRIPTION
+response NativeBroadcastRunResult.results[] | object | MISSING DESCRIPTION
+response NativeBroadcastRunResult.results[].ok | boolean, required | MISSING DESCRIPTION
+response NativeBroadcastRunResult.results[].reason | string, nullable | MISSING DESCRIPTION
+response NativeBroadcastRunResult.results[].threadId | string, required | MISSING DESCRIPTION
+response NativeBroadcastTask | object | MISSING DESCRIPTION
+response NativeBroadcastTask.attachment | object, required, nullable | MISSING DESCRIPTION
+response NativeBroadcastTask.attachment.kind | string, required | MISSING DESCRIPTION
+response NativeBroadcastTask.attachment.name | string, required | MISSING DESCRIPTION
+response NativeBroadcastTask.attachment.size | integer, required, min 0, format uint64 | MISSING DESCRIPTION
+response NativeBroadcastTask.attachment.sourceId | string, required | MISSING DESCRIPTION
+response NativeBroadcastTask.createdAt | string, required | MISSING DESCRIPTION
+response NativeBroadcastTask.enabled | boolean, required | MISSING DESCRIPTION
+response NativeBroadcastTask.id | string, required | MISSING DESCRIPTION
+response NativeBroadcastTask.lastResult | object, required, nullable | MISSING DESCRIPTION
+response NativeBroadcastTask.lastResult.at | integer, required, format int64 | When the run finished, in unix seconds.
+response NativeBroadcastTask.lastResult.results | array of object, required | MISSING DESCRIPTION
+response NativeBroadcastTask.lastResult.results[] | object | MISSING DESCRIPTION
+response NativeBroadcastTask.lastResult.results[].ok | boolean, required | MISSING DESCRIPTION
+response NativeBroadcastTask.lastResult.results[].reason | string, nullable | MISSING DESCRIPTION
+response NativeBroadcastTask.lastResult.results[].threadId | string, required | MISSING DESCRIPTION
+response NativeBroadcastTask.lastResult.scheduledAt | integer, required, format int64 | The slot this run belonged to, in unix seconds.
+response NativeBroadcastTask.lastRunAt | integer, required, nullable, format int64 | MISSING DESCRIPTION
+response NativeBroadcastTask.nextRunAt | integer, required, nullable, format int64 | MISSING DESCRIPTION
+response NativeBroadcastTask.scheduleKind | string, required | `daily` or `weekly`.
+response NativeBroadcastTask.targets | array of string, required | MISSING DESCRIPTION
+response NativeBroadcastTask.text | string, required | MISSING DESCRIPTION
+response NativeBroadcastTask.timeOfDay | string, required | `HH:MM` local time.
+response NativeBroadcastTask.updatedAt | string, required | MISSING DESCRIPTION
+response NativeBroadcastTask.weekdays | string, required | ISO weekdays (1=Monday .. 7=Sunday); empty for daily tasks.
+response NativeBroadcastTaskList | object | The list envelope, so the shape a caller reads is the shape the docs describe.
+response NativeBroadcastTaskList.items | array of object, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[] | object | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].attachment | object, required, nullable | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].attachment.kind | string, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].attachment.name | string, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].attachment.size | integer, required, min 0, format uint64 | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].attachment.sourceId | string, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].createdAt | string, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].enabled | boolean, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].id | string, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].lastResult | object, required, nullable | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].lastResult.at | integer, required, format int64 | When the run finished, in unix seconds.
+response NativeBroadcastTaskList.items[].lastResult.results | array of object, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].lastResult.results[] | object | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].lastResult.results[].ok | boolean, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].lastResult.results[].reason | string, nullable | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].lastResult.results[].threadId | string, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].lastResult.scheduledAt | integer, required, format int64 | The slot this run belonged to, in unix seconds.
+response NativeBroadcastTaskList.items[].lastRunAt | integer, required, nullable, format int64 | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].nextRunAt | integer, required, nullable, format int64 | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].scheduleKind | string, required | `daily` or `weekly`.
+response NativeBroadcastTaskList.items[].targets | array of string, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].text | string, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].timeOfDay | string, required | `HH:MM` local time.
+response NativeBroadcastTaskList.items[].updatedAt | string, required | MISSING DESCRIPTION
+response NativeBroadcastTaskList.items[].weekdays | string, required | ISO weekdays (1=Monday .. 7=Sunday); empty for daily tasks.
 response NativeContact | object | A contact saved in the account's profile.
 response NativeContact.alias | string, required, nullable | The custom WeChat ID the contact chose, which they can change. Null when none is saved.
 response NativeContact.classification | object, nullable | What kind of peer this is, worked out from the saved profile each time it is read. Missing details do not mean the peer is an ordinary person or that you are not subscribed to it.
@@ -1270,6 +1342,7 @@ response StorageUsage.tables[].rows | integer, required, format int64 | Number o
 response StorageUsage.unresolved | object, required | Records retention keeps whole until they finish or expire.
 route DELETE /v1/access-tokens/{id} | scope owner token, response untyped | Revoke an API token so it stops working.
 route DELETE /v1/accounts/{a} | scope admin, request NativeAccountRemovalRequest, response NativeAccountRemoval, sdk response NativeAccountRemoval | Unregister a signed-out account. Its local files are kept. The body must repeat the account ID to confirm.
+route DELETE /v1/accounts/{a}/broadcast-tasks/{id} | scope send, response NativeBroadcastRemoval, sdk response NativeBroadcastRemoval | Delete a scheduled group message.
 route DELETE /v1/accounts/{a}/contact-requests/{id} | scope admin, idempotency key required, request NativeContactRequestVersion, response NativeOperation, status 202, sdk response NativeOperation | Delete local request history; does not reject or cancel on the server.
 route DELETE /v1/accounts/{a}/contacts/{id} | scope admin, idempotency key required, response NativeOperation, status 202, sdk response NativeOperation | Remove this account contact relationship, preserving chat history.
 route DELETE /v1/accounts/{a}/custom-stickers/{id} | scope send, idempotency key required, response MediaJob, status 202, sdk response MediaJob | Remove Saved membership asynchronously using If-Match.
@@ -1285,6 +1358,8 @@ route GET /v1/access-tokens | scope owner token, response untyped | List the API
 route GET /v1/accounts | scope read, response untyped | List the accounts this token can read, with their connection status.
 route GET /v1/accounts/{a} | scope read, response untyped | Show one account and its connection status.
 route GET /v1/accounts/{a}/avatars/{id} | scope media, response image/* | Get the cached avatar picture of a contact or group. It does not download a new one.
+route GET /v1/accounts/{a}/broadcast-tasks | scope read, response NativeBroadcastTaskList, sdk response NativeBroadcastTaskList | List the scheduled group messages of an account. Each task owns its schedule, text and groups.
+route GET /v1/accounts/{a}/broadcast-tasks/{id} | scope read, response NativeBroadcastTask, sdk response NativeBroadcastTask | Read one scheduled group message.
 route GET /v1/accounts/{a}/calls/current | scope calls, response CallSnapshot, sdk response CallSnapshot | Show whether the account is in a call, the incoming offer and the available call features.
 route GET /v1/accounts/{a}/calls/socket | scope calls, upgrade websocket, socket control | Open the call control WebSocket for commands and events. See calls-websocket.txt.
 route GET /v1/accounts/{a}/calls/{call}/media | scope calls, upgrade websocket, socket media | Open the call media WebSocket that carries binary audio and video for a call you own. See calls-websocket.txt.
@@ -1294,6 +1369,7 @@ route GET /v1/accounts/{a}/contact-requests | scope read, query NativeContactReq
 route GET /v1/accounts/{a}/contact-requests/{id} | scope read, response NativeContactRequest, sdk response NativeContactRequest | Read a request conversation and its current version.
 route GET /v1/accounts/{a}/contacts | scope read, query PageQuery, response NativeContactPage, sdk response NativePage<NativeContact> | List contacts and their relationship privacy when available.
 route GET /v1/accounts/{a}/contacts/{id} | scope read, response NativeContact, sdk response NativeContact | Show one contact and its relationship privacy when available.
+route GET /v1/accounts/{a}/cowagent | scope read, response untyped | Show the CowAgent channel of an account: whether it is on, where it sends, which peers may use it, and whether a key is stored. The key itself is never returned.
 route GET /v1/accounts/{a}/custom-stickers | scope media, response CustomStickerList, sdk response CustomStickerList | Read ordered Saved membership from the official profile without a network refresh.
 route GET /v1/accounts/{a}/custom-stickers/{id} | scope media, response CustomSticker, sdk response CustomSticker | Read one Saved sticker by its stable identity.
 route GET /v1/accounts/{a}/event-log | scope read, query EventQuery, response untyped or sse NativeEvent, sdk response NativeEvent | Read events after a cursor as a JSON page. With Accept: text/event-stream it streams them instead.
@@ -1333,6 +1409,7 @@ route GET /v1/accounts/{a}/threads/{thread}/messages | scope read, query PageQue
 route GET /v1/status | scope read, response NativeStatus, sdk response NativeStatus | Show the daemon identity, version, data directory and state.
 route GET /v1/tokens | scope owner token, response untyped | List the API tokens that have been issued, without their secret values.
 route PATCH /v1/accounts/{a} | scope admin, request UpdateAccountRequest, response untyped | Change an account alias or whether it connects automatically when the daemon starts.
+route PATCH /v1/accounts/{a}/broadcast-tasks/{id} | scope send, request NativeBroadcastTaskInput, response NativeBroadcastTask, sdk response NativeBroadcastTask | Replace a task whole. Enabling it or moving its schedule recomputes the first slot instead of firing one that already passed.
 route PATCH /v1/accounts/{a}/contacts/{id} | scope admin, idempotency key required, request NativeContactUpdate, response NativeOperation, status 202, sdk response NativeOperation | Change relationship privacy or the remark against the inspected version.
 route PATCH /v1/accounts/{a}/custom-stickers/{id} | scope send, idempotency key required, request MoveCustomStickerRequest, response MediaJob, status 202, sdk request MoveCustomStickerRequest, sdk response MediaJob | Change Saved placement using If-Match and a relative anchor.
 route PATCH /v1/accounts/{a}/groups/{id} | scope admin, idempotency key required, request NativeGroupNameRequest, response NativeOperation, status 202, sdk response NativeOperation | Rename a group.
@@ -1343,6 +1420,8 @@ route POST /v1/accounts/{a}/auth/disconnect | scope login, response untyped | Cl
 route POST /v1/accounts/{a}/auth/login | scope login, idempotency key optional, request LoginRequest, response NativeOperation, status 202, sdk request LoginRequest, sdk response NativeOperation | Start signing the account in with a saved device or a QR code. Poll the returned operation.
 route POST /v1/accounts/{a}/auth/logout-local | scope login, response untyped | Sign the account out on this daemon only, without asking WeChat to revoke the login.
 route POST /v1/accounts/{a}/avatars/{id}/refresh | scope media and read, request RefreshAvatarRequest (optional), response untyped, status 202, sdk response NativeOperation | Ask WeChat for the latest avatar of one contact, with optional group context for an OpenIM member. Poll the returned operation.
+route POST /v1/accounts/{a}/broadcast-tasks | scope send, request NativeBroadcastTaskInput, response NativeBroadcastTask, status 201, sdk response NativeBroadcastTask | Create a scheduled group message. The first slot is the next time the schedule allows.
+route POST /v1/accounts/{a}/broadcast-tasks/{id}/run | scope send, response NativeBroadcastRunResult, sdk response NativeBroadcastRunResult | Send a task now without changing its schedule, so an operator can confirm the text and groups first.
 route POST /v1/accounts/{a}/calls/tickets | scope calls, request CallTicketRequest, response CallTicketResponse, sdk request CallTicketRequest, sdk response CallTicketResponse | Issue a short-lived single-use ticket for opening a call WebSocket from a browser.
 route POST /v1/accounts/{a}/connect | scope login, response untyped, status 202, sdk response NativeOperation | Connect the signed-in account to WeChat. Poll the returned operation.
 route POST /v1/accounts/{a}/consumers/{consumer}/ack | scope read, request EventAckRequest, response untyped | Record how far a named consumer has read the event stream. It never marks messages read.
@@ -1383,6 +1462,7 @@ route POST /v1/accounts/{a}/uploads | scope send, request multipart, response un
 route POST /v1/daemon/shutdown | scope owner token, request untyped, response untyped | Stop the daemon. The body repeats the process ID, server ID and ownership generation from the status route, so a stale caller cannot stop a newer daemon.
 route POST /v1/profiles/official | scope admin, request OfficialProfileRequest, response OfficialProfileSelection, sdk request OfficialProfileRequest, sdk response OfficialProfileSelection | Find and attach an official WeChat profile on the daemon host as a new account. The token must cover every account.
 route POST /v1/tokens | scope owner token, request TokenRequest, response untyped | Create an API token limited to chosen accounts and scopes. The secret token value is returned only in this response.
+route PUT /v1/accounts/{a}/cowagent | scope admin, request untyped, response untyped | Replace the CowAgent channel of an account. An omitted apiKey keeps the stored key and an empty one clears it; the key is sealed before it is stored.
 route PUT /v1/accounts/{a}/groups/{id}/my-name | scope admin, idempotency key required, request NativeGroupMyNameRequest, response NativeOperation, status 202, sdk response NativeOperation | Set your own display name in a group.
 route PUT /v1/accounts/{a}/sticker-packs/{id}/membership | scope send, idempotency key required, request StickerPackMembershipRequest, response MediaJob, status 202, sdk response MediaJob | Establish eligible-free pack membership, independently of content acquisition.
 route PUT /v1/accounts/{a}/threads/{id}/notifications | scope admin, idempotency key required, request NativeThreadNotificationsRequest, response NativeOperation, status 202, sdk response NativeOperation | Mute or unmute notifications for a chat.

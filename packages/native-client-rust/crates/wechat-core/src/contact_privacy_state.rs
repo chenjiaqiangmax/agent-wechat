@@ -67,6 +67,32 @@ impl Core {
             .is_none())
     }
 
+    /// Resolve several contacts' privacy state in one control-table read.
+    ///
+    /// Each `runtime` call takes the sidecar locks and re-validates the file, so
+    /// checking a page of friends one by one held those locks `page.len()` times.
+    /// The batched key lookup takes them once.
+    pub(super) fn contact_privacy_unresolved_set(
+        &self,
+        account: &str,
+        usernames: &[String],
+    ) -> Result<std::collections::BTreeSet<String>> {
+        if usernames.is_empty() {
+            return Ok(Default::default());
+        }
+        let keys: Vec<String> = usernames
+            .iter()
+            .map(|username| key("unresolved", username))
+            .collect();
+        // `runtime_keys` accepts at most 500 keys; a catalog page is at most 200.
+        let present = self.store.runtime_keys(account, &keys)?;
+        Ok(usernames
+            .iter()
+            .filter(|username| present.contains(&key("unresolved", username)))
+            .cloned()
+            .collect())
+    }
+
     /// Keep only receipt ordering and an unresolved marker, never a privacy-state copy.
     pub(super) fn invalidate_contact_privacy(
         &self,

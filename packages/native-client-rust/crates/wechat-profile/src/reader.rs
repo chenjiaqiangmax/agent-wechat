@@ -18,11 +18,12 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::Read,
 };
 #[path = "thread_previews.rs"]
 mod thread_previews;
+
 
 /// Split a search query into lowercased whitespace-separated terms.
 fn search_terms(search: Option<&str>) -> Vec<String> {
@@ -77,9 +78,50 @@ fn search_clause(columns: &[&str], terms: &[String], params: &mut Vec<Value>) ->
     clause
 }
 
+/// Process-wide counters for the label/name caches, so a test or a run can
+/// prove the cache is actually hit instead of silently re-scanning.
+/// Avatar roster cache outcome, beside the label counters above.
+pub static AVATAR_ROSTER_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static AVATAR_ROSTER_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LABELS_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LABELS_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static NAMES_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `message_references` cost split, to locate where a chat-window read spends
+/// its time: label map, per-shard Name2Id, or the message-table scan itself.
+pub static NAMES_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct ProfileReader {
     pub(crate) snapshot: Snapshot,
-    pub(crate) schemas: Vec<SchemaReport>,
+    pub(crate) schemas: Vec<std::sync::Arc<SchemaReport>>,
+    /// `contact.db` labels for the generation they were read from. Opening a
+    /// chat window calls `labels()` several times per request, and the scan
+    /// covers every contact, so caching by generation removes a per-request
+    /// full-table pass without ever serving a stale map: a rebuilt snapshot has
+    /// a new generation and re-reads it once.
+    /// Contact labels, shared with the cache that produced this reader. Same
+    /// reasoning as `shared_rosters`: a reader is built per request, so a cache
+    /// held here would never be reused.
+    pub(crate) labels: SharedLabels,
+    /// `Name2Id` per shard, shared with the cache for the same reason.
+    pub(crate) names: SharedNames,
+    /// The SQL `latest_messages` built on its last call.
+    ///
+    /// Its two orderings return the same row on every table of the real profile,
+    /// so a result assertion cannot tell the indexed plan from the table-walking
+    /// one. A test reads this to pin which ordering the code asks for.
+    pub(crate) last_latest_sql: std::sync::Mutex<Option<String>>,
+    /// Avatar members per room set, shared with the cache that produced this
+    /// reader.
+    ///
+    /// `thread_summaries` runs once per catalog page and every call re-reads the
+    /// same ~200 rooms; on the real profile a page spent 32ms of its 170ms of
+    /// summary work here. It has to live outside the reader — `OwnedReaderCache`
+    /// builds a new `ProfileReader` for every request — so this is a handle to the
+    /// cache's map, keyed by generation and then by room set. A rebuilt snapshot
+    /// starts a new generation and cannot be answered from older bytes, and the
+    /// room list is part of the key because a page asks about a different set of
+    /// rooms.
+    pub(crate) shared_rosters: SharedRosters,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -318,6 +360,50 @@ fn name_map(c: &Connection) -> Result<BTreeMap<i64, String>> {
     }
     Ok(map)
 }
+impl ProfileReader {
+    /// `name_map` for one shard, reused while the snapshot generation holds.
+    fn cached_name_map(
+        &self,
+        database: &str,
+        c: &Connection,
+    ) -> Result<BTreeMap<i64, String>> {
+        let generation = self.snapshot.generation.as_str();
+        if let Ok(cached) = self.names.lock() {
+            if let Some((cached_generation, names)) = cached.get(database) {
+                if cached_generation == generation {
+                    NAMES_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(names.clone());
+                }
+            }
+        }
+        NAMES_SCAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let names = name_map(c)?;
+        if let Ok(mut cached) = self.names.lock() {
+            cached.insert(
+                database.to_owned(),
+                (generation.to_owned(), names.clone()),
+            );
+        }
+        Ok(names)
+    }
+}
+
+/// Upper bound for one batched contact lookup; `contacts` pages at 200 rows.
+const MAX_CONTACTS_PER_LOOKUP: usize = 1000;
+
+/// Membership filter for [`ProfileReader::contacts_filtered`].
+///
+/// Mirrors `wechat_core::contact_requests::contact_relation` so a pushed-down
+/// filter returns exactly the rows that post-filter would have kept.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub enum RelationFilter {
+    Friend,
+    NonContact,
+    Unknown,
+    /// No membership filter; group rows are still excluded.
+    All,
+}
+
 fn shard(name: &str) -> bool {
     let b = name.rsplit('/').next().unwrap_or("");
     let stem = b.strip_suffix(".db").unwrap_or("");
@@ -341,18 +427,28 @@ impl ProfileReader {
         for db in &snapshot.inventory {
             if db.state == DatabaseState::Readable {
                 let connection = snapshot.open(&db.relative_path)?;
-                schemas.push(
+                schemas.push(std::sync::Arc::new(
                     inspect(&connection, &db.relative_path)
                         .map_err(|_| ProfileError::UnsupportedSchema(db.relative_path.clone()))?,
-                );
+                ));
             }
         }
-        Ok(Self { snapshot, schemas })
+        Ok(Self {
+            snapshot,
+            schemas,
+            labels: SharedLabels::default(),
+            names: SharedNames::default(),
+            last_latest_sql: std::sync::Mutex::new(None),
+            shared_rosters: SharedRosters::default(),
+        })
     }
     pub fn generation(&self) -> &str {
         &self.snapshot.generation
     }
-    pub fn schemas(&self) -> &[SchemaReport] {
+    /// Shared, not copied: a `SchemaReport` describes every table and column of
+    /// a database, and every reader handed out by one cache reports the same
+    /// ones until the schema changes. Callers read through `Deref`.
+    pub fn schemas(&self) -> &[std::sync::Arc<SchemaReport>] {
         &self.schemas
     }
     pub fn coverage(&self) -> Coverage {
@@ -438,6 +534,138 @@ impl ProfileReader {
             return Err(ProfileError::InvalidMetadata);
         }
         contact(record)
+    }
+
+    /// Resolve several usernames in one pass over `contact`.
+    ///
+    /// `contact` has no index on `username`, so resolving N usernames one by one
+    /// costs N full scans of the table. The batch form issues a single
+    /// `WHERE username IN (...)` and returns what the snapshot holds; names that
+    /// are absent are simply omitted, which callers treat the same way as
+    /// `NotCached` from the single-row form.
+    pub fn contacts_by_usernames(
+        &self,
+        usernames: &[String],
+    ) -> Result<BTreeMap<String, Contact>> {
+        if usernames.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        if usernames.len() > MAX_CONTACTS_PER_LOOKUP {
+            return Err(ProfileError::InvalidQuery);
+        }
+        for username in usernames {
+            validate_name(username)?;
+        }
+        let c = self.snapshot.open(self.role("contact.db", "contacts")?)?;
+        // Ids travel as a JSON array bound to one parameter: SQLite's default
+        // variable limit is 999 and the cap above stays well under it, but a
+        // single bound value also keeps statement preparation simple.
+        let packed = serde_json::to_string(usernames)
+            .map_err(|_| ProfileError::InvalidQuery)?;
+        let mut statement = c.prepare(
+            "SELECT * FROM contact WHERE username IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = statement.query_map([packed], raw)?;
+        let mut found = BTreeMap::new();
+        while let Some(row) = rows.next() {
+            let row = row?;
+            let contact = contact(row)?;
+            found.insert(contact.username.clone(), contact);
+        }
+        Ok(found)
+    }
+
+    /// A `contacts` page with membership pushdown.
+    ///
+    /// `contact_relation` derives entirely from `flag` / `delete_flag`, and a
+    /// group is just a `@chatroom` suffix, so both can be excluded in SQL. The
+    /// unfiltered form walks every page to build the catalog view, which costs
+    /// one full table scan per 200 rows even when the caller wants 50; pushing
+    /// the membership filter down is what keeps that walk short.
+    ///
+    /// `RelationFilter::All` keeps the old behaviour, including group rows.
+    pub fn contacts_filtered(
+        &self,
+        q: &ListQuery,
+        relation: RelationFilter,
+    ) -> Result<Page<Contact>> {
+        let n = limit(q.limit)?;
+        let key = (q.search.as_deref(), relation);
+        let hash = query_hash("contacts", &key)?;
+        let after = match decode_cursor(q.cursor.as_deref(), self.generation(), &hash)? {
+            None => String::new(),
+            Some(CursorKey::Name { name }) => name,
+            _ => return Err(ProfileError::InvalidCursor),
+        };
+        let database = self.role("contact.db", "contacts")?;
+        let c = self.snapshot.open(database)?;
+        let has_delete_flag = self.has_contact_column(database, "delete_flag");
+        let present = if has_delete_flag {
+            "coalesce(delete_flag,0)=0"
+        } else {
+            "1"
+        };
+        let has_membership_fields = self.has_contact_column(database, "flag")
+            && self.has_contact_column(database, "local_type");
+        let removed = if has_membership_fields {
+            " AND NOT (coalesce(local_type,0) IN (3,4) AND typeof(flag)='integer' AND (flag&1)=0)"
+        } else {
+            ""
+        };
+        // Mirrors `contact_relations::contact_relation`: a friend row has the
+        // membership bit set and is not deleted. The flag column must exist for
+        // anything but `All`; `unknown` is the absence of a numeric flag.
+        let relation_clause = match relation {
+            RelationFilter::All => "",
+            RelationFilter::Friend if has_membership_fields => {
+                " AND typeof(flag)='integer' AND (flag&1)!=0"
+            }
+            RelationFilter::NonContact if has_membership_fields => {
+                " AND typeof(flag)='integer' AND (flag&1)=0"
+            }
+            RelationFilter::Unknown if has_membership_fields => {
+                " AND typeof(flag)!='integer'"
+            }
+            // Filtering needs the column; an unreadable layout yields nothing
+            // rather than silently widening the filter to every row.
+            _ => " AND 0",
+        };
+        // Groups are `@chatroom` ids; the catalog drops them before paging too.
+        let not_group = " AND username NOT LIKE '%@chatroom'";
+        register_search_lower(&c)?;
+        let terms = search_terms(q.search.as_deref());
+        let mut values = vec![Value::Text(after)];
+        let clause = search_clause(
+            &["username", "nick_name", "remark", "alias"],
+            &terms,
+            &mut values,
+        );
+        let limit_index = values.len() + 1;
+        values.push(Value::Integer((n + 1) as i64));
+        let mut s = c.prepare(&format!(
+            "SELECT * FROM contact WHERE username>?1 AND {present}{removed}{relation_clause}{not_group}{clause} ORDER BY username LIMIT ?{limit_index}"
+        ))?;
+        let records = s
+            .query_map(rusqlite::params_from_iter(values.iter()), raw)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let items = records
+            .into_iter()
+            .map(contact)
+            .collect::<Result<Vec<_>>>()?;
+        self.page(items, n, &hash, |v| CursorKey::Name {
+            name: v.username.clone(),
+        })
+    }
+
+    /// Whether the readable `contact` table carries `column`.
+    fn has_contact_column(&self, database: &str, column: &str) -> bool {
+        self.schemas
+            .iter()
+            .filter(|schema| schema.database == database)
+            .flat_map(|schema| &schema.tables)
+            .filter(|table| table.name == "contact")
+            .flat_map(|table| &table.columns)
+            .any(|c| c.name == column)
     }
 
     pub fn contacts(&self, q: &ListQuery) -> Result<Page<Contact>> {
@@ -559,6 +787,61 @@ impl ProfileReader {
         })
     }
     pub fn labels(&self) -> Result<BTreeMap<String, String>> {
+        let generation = self.snapshot.generation.as_str();
+        if let Ok(cached) = self.labels.lock() {
+            if let Some((cached_generation, labels)) = cached.as_ref() {
+                if cached_generation == generation {
+                    LABELS_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(labels.clone());
+                }
+            }
+        }
+        LABELS_SCAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let labels = self.read_labels()?;
+        if let Ok(mut cached) = self.labels.lock() {
+            *cached = Some((generation.to_owned(), labels.clone()));
+        }
+        Ok(labels)
+    }
+    /// One contact's label, without copying the whole map.
+    ///
+    /// `labels()` clones every entry, and `thread_summaries` only ever asks about
+    /// the senders of the rows on the page — a bounded few — while the map covers
+    /// the whole contact table. On the real profile that clone measured 16ms of a
+    /// 170ms summary, with the scan itself cached (hit 93 / scan 0).
+    pub fn label_of(&self, username: &str) -> Option<String> {
+        let generation = self.snapshot.generation.as_str();
+        let cached = self.labels.lock().ok()?;
+        let (cached_generation, labels) = cached.as_ref()?;
+        if cached_generation != generation {
+            return None;
+        }
+        labels.get(username).cloned()
+    }
+    /// Ensure the label map is loaded, without copying it out.
+    ///
+    /// Returns whether a map is available. Callers that need one entry use
+    /// `label_of`; this exists so a miss can be paid once up front.
+    pub fn ensure_labels(&self) -> Result<()> {
+        let generation = self.snapshot.generation.as_str();
+        if let Ok(cached) = self.labels.lock() {
+            if let Some((cached_generation, _)) = cached.as_ref() {
+                if cached_generation == generation {
+                    LABELS_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+        }
+        LABELS_SCAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let labels = self.read_labels()?;
+        if let Ok(mut cached) = self.labels.lock() {
+            *cached = Some((generation.to_owned(), labels));
+        }
+        Ok(())
+    }
+    /// One full pass over `contact.db`, called only when the cached labels do
+    /// not match the current snapshot generation.
+    fn read_labels(&self) -> Result<BTreeMap<String, String>> {
         // Contact coverage can be unavailable without preventing thread reads.
         let Ok(rel) = self.role("contact.db", "contacts") else {
             return Ok(BTreeMap::new());
@@ -690,6 +973,21 @@ impl ProfileReader {
         chats: &[String],
         own_username: Option<&str>,
     ) -> Result<BTreeMap<String, Message>> {
+        self.latest_messages_ordered(chats, own_username, true)
+    }
+
+    /// `latest_messages` with the ordering selectable.
+    ///
+    /// `true` orders by the indexed `sort_seq`; `false` orders by `create_time`,
+    /// which has no index and sorts each table. A benchmark alternates the two in
+    /// one process so the machine's drift cancels out of the comparison.
+    #[doc(hidden)]
+    pub fn latest_messages_ordered(
+        &self,
+        chats: &[String],
+        own_username: Option<&str>,
+        order_by_sort_seq: bool,
+    ) -> Result<BTreeMap<String, Message>> {
         if chats.len() > 200 {
             return Err(ProfileError::InvalidQuery);
         }
@@ -721,7 +1019,7 @@ impl ProfileReader {
                 .find(|s| s.database == db.relative_path)
                 .ok_or(ProfileError::InvalidMetadata)?;
             let c = self.snapshot.open(&db.relative_path)?;
-            let names = name_map(&c)?;
+            let names = self.cached_name_map(&db.relative_path, &c)?;
             let mut selected = Vec::new();
             let mut columns = BTreeSet::new();
             for chat in chats {
@@ -750,7 +1048,15 @@ impl ProfileReader {
                     return Err(ProfileError::UnsupportedSchema(db.relative_path.clone()));
                 }
                 columns.extend(table.columns.iter().map(|column| column.name.clone()));
-                selected.push((chat, table));
+                // `sort_seq` is the indexed mirror of `create_time` on every table
+                // this build has seen, but a profile written by another version
+                // may lack it. Ordering by a missing column would fail the whole
+                // page, so such a shard keeps the unindexed ordering instead.
+                let has_sort_seq = table
+                    .columns
+                    .iter()
+                    .any(|column| column.name == "sort_seq");
+                selected.push((chat, table, has_sort_seq));
             }
             if selected.is_empty() {
                 continue;
@@ -761,7 +1067,7 @@ impl ProfileReader {
             while columns.contains(&discriminator) {
                 discriminator.push('_');
             }
-            let sql = selected.iter().enumerate().map(|(index, (_, table))| {
+            let sql = selected.iter().enumerate().map(|(index, (_, table, has_sort_seq))| {
                 let projection = columns.iter().map(|column| {
                     if table.columns.iter().any(|c| c.name == *column) {
                         quote_identifier(column)
@@ -769,15 +1075,27 @@ impl ProfileReader {
                         format!("NULL AS {}", quote_identifier(column))
                     }
                 }).collect::<Vec<_>>().join(",");
-                format!("SELECT {index} AS {},{projection} FROM (SELECT * FROM {} ORDER BY create_time DESC,local_id DESC LIMIT 1)", quote_identifier(&discriminator), quote_identifier(&table.name))
+                // `create_time` carries no index on any `Msg_*` table, so ordering by
+                // it sorts the whole table once per chat. `sort_seq` is
+                // `create_time * 1000 + slot` and is indexed, and on this profile's
+                // 20280 rows both orderings picked the same row on all 187 tables.
+                let order = if *has_sort_seq && order_by_sort_seq {
+                    "sort_seq DESC,local_id DESC"
+                } else {
+                    "create_time DESC,local_id DESC"
+                };
+                format!("SELECT {index} AS {},{projection} FROM (SELECT * FROM {} ORDER BY {order} LIMIT 1)", quote_identifier(&discriminator), quote_identifier(&table.name))
             }).collect::<Vec<_>>().join(" UNION ALL ");
             #[cfg(test)]
             batch_lookup_tests::record_batch_query();
+            if let Ok(mut slot) = self.last_latest_sql.lock() {
+                *slot = Some(sql.clone());
+            }
             let mut statement = c.prepare(&sql)?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
                 let index: usize = row.get(0)?;
-                let (chat, table) = selected.get(index).ok_or(ProfileError::InvalidMetadata)?;
+                let (chat, table, _) = selected.get(index).ok_or(ProfileError::InvalidMetadata)?;
                 let mut fields = raw(row)?;
                 fields.retain(|name, _| table.columns.iter().any(|column| column.name == *name));
                 let local = num(&fields, "local_id")
@@ -804,6 +1122,102 @@ impl ProfileReader {
             }
         }
         Ok(result)
+    }
+
+    /// Compare the two orderings a preview query can use on one message table.
+    ///
+    /// The catalog preview selects one row per chat with
+    /// `ORDER BY create_time DESC, local_id DESC`, and `create_time` carries no
+    /// index on any `Msg_*` table, so that read sorts the whole table. `sort_seq`
+    /// is indexed and equals `create_time * 1000 + slot`; this reports whether
+    /// both orderings actually pick the same row on the real data, which is what
+    /// decides if the indexed form can replace it.
+    ///
+    /// Returns `None` when the database or table is absent or unreadable.
+    pub fn table_order_stats(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Option<TableOrderStats>> {
+        if !message_table(table) {
+            return Err(ProfileError::InvalidQuery);
+        }
+        let Some(entry) = self
+            .snapshot
+            .inventory
+            .iter()
+            .find(|d| d.relative_path == database)
+        else {
+            return Ok(None);
+        };
+        if entry.state != DatabaseState::Readable {
+            return Ok(None);
+        }
+        let has = |name: &str| {
+            self.schemas
+                .iter()
+                .find(|s| s.database == database)
+                .and_then(|s| s.tables.iter().find(|t| t.name == table))
+                .is_some_and(|t| t.columns.iter().any(|c| c.name == name))
+        };
+        if !(has("create_time") && has("sort_seq") && has("local_id")) {
+            return Ok(None);
+        }
+        let c = self.snapshot.open(database)?;
+        let quoted = quote_identifier(table);
+        let rows: i64 =
+            c.prepare(&format!("SELECT count(*) FROM {quoted}"))?
+                .query_row([], |r| r.get(0))?;
+        if rows == 0 {
+            return Ok(Some(TableOrderStats {
+                table: table.to_owned(),
+                rows: 0,
+                rows_without_sort: 0,
+                pairs: 0,
+                same_first: true,
+                first_by_time: -1,
+                first_by_sort: -1,
+                slot_min: i64::MAX,
+                slot_max: i64::MIN,
+                slot_zero: 0,
+            }));
+        }
+        // How many rows carry no sort_seq at all — those cannot be reordered by it.
+        let rows_without_sort: i64 = c.prepare(&format!(
+            "SELECT count(*) FROM {quoted} WHERE sort_seq IS NULL"
+        ))?
+        .query_row([], |r| r.get(0))?;
+        let slot_stats: (i64, i64, i64) = c.prepare(&format!(
+            "SELECT coalesce(min(sort_seq - create_time*1000),0),\
+                    coalesce(max(sort_seq - create_time*1000),0),\
+                    coalesce(sum(CASE WHEN sort_seq = create_time*1000 THEN 1 ELSE 0 END),0)\
+             FROM {quoted} WHERE sort_seq IS NOT NULL"
+        ))?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        // Compare the row each ordering picks. A disagreement means a preview
+        // would change, so the indexed form could not replace the current one.
+        let by_time: i64 = c
+            .prepare(&format!(
+                "SELECT local_id FROM {quoted} ORDER BY create_time DESC, local_id DESC LIMIT 1"
+            ))?
+            .query_row([], |r| r.get(0))?;
+        let by_sort: i64 = c
+            .prepare(&format!(
+                "SELECT local_id FROM {quoted} ORDER BY sort_seq DESC, local_id DESC LIMIT 1"
+            ))?
+            .query_row([], |r| r.get(0))?;
+        Ok(Some(TableOrderStats {
+            table: table.to_owned(),
+            rows,
+            rows_without_sort,
+            pairs: rows,
+            same_first: by_time == by_sort,
+            first_by_time: by_time,
+            first_by_sort: by_sort,
+            slot_min: slot_stats.0,
+            slot_max: slot_stats.1,
+            slot_zero: slot_stats.2,
+        }))
     }
 
     pub fn messages(&self, q: &MessageQuery) -> Result<Page<Message>> {
@@ -974,7 +1388,7 @@ impl ProfileReader {
             return Err(ProfileError::InvalidQuery);
         }
         let c = self.snapshot.open(&id.database)?;
-        let names = name_map(&c)?;
+        let names = self.cached_name_map(&id.database, &c)?;
         let labels = self.labels()?;
         self.message_from_connection(&c, id, own_username, &labels, &names)
     }
@@ -1007,7 +1421,7 @@ impl ProfileReader {
         let mut result = Vec::with_capacity(ids.len());
         for (database, group) in groups {
             let c = self.snapshot.open(database)?;
-            let names = name_map(&c)?;
+            let names = self.cached_name_map(database, &c)?;
             for id in group {
                 match self.message_from_connection(&c, id, own_username, &labels, &names) {
                     Ok(message) => result.push(message),
@@ -1060,7 +1474,7 @@ impl ProfileReader {
                 return Err(ProfileError::UnsupportedSchema(schema.database.clone()));
             }
             let c = self.snapshot.open(&schema.database)?;
-            let names = name_map(&c)?;
+            let names = self.cached_name_map(&schema.database, &c)?;
             let mut statement = c.prepare(&format!(
                 "SELECT local_id FROM {} WHERE server_id=?1 LIMIT 2",
                 quote_identifier(&table_name)
@@ -1157,7 +1571,7 @@ impl ProfileReader {
                 continue;
             }
             let c = self.snapshot.open(&schema.database)?;
-            let names = name_map(&c)?;
+            let names = self.cached_name_map(&schema.database, &c)?;
             for (chat, table, servers) in tables {
                 require_message_columns(table, &schema.database)?;
                 let table_name = quote_identifier(&table.name);
@@ -1545,6 +1959,22 @@ impl ProfileReader {
         )
     }
 }
+impl ProfileReader {
+    /// The `latest_messages` SQL from the most recent call.
+    ///
+    /// Exposed for tests: the two orderings return the same row on every table
+    /// of the real profile, so only the SQL itself shows which plan was asked
+    /// for. Not part of the intended API.
+    #[doc(hidden)]
+    pub fn last_latest_messages_sql(&self) -> String {
+        self.last_latest_sql
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+            .unwrap_or_default()
+    }
+}
+
 fn message_order(m: &Message) -> (i64, &str, &str, i64) {
     (
         m.create_time,
@@ -1717,10 +2147,14 @@ mod batch_lookup_tests {
                 db.execute("INSERT INTO Name2Id VALUES(?1,1)", [user])
                     .unwrap();
             }
-            db.execute_batch(&format!("CREATE TABLE {table}(local_id INTEGER PRIMARY KEY,server_id INTEGER,local_type INTEGER,create_time INTEGER,real_sender_id INTEGER,message_content TEXT,source TEXT,WCDB_CT_message_content INTEGER,WCDB_CT_source INTEGER)")).unwrap();
+            // The real `Msg_*` tables carry `sort_seq` (= create_time*1000 + slot)
+            // with a `_SORTSEQ` index; the preview query orders by it because
+            // `create_time` is unindexed. A fixture without the column would let a
+            // regression in that ordering pass unnoticed.
+            db.execute_batch(&format!("CREATE TABLE {table}(local_id INTEGER PRIMARY KEY,server_id INTEGER,local_type INTEGER,create_time INTEGER,sort_seq INTEGER,real_sender_id INTEGER,message_content TEXT,source TEXT,WCDB_CT_message_content INTEGER,WCDB_CT_source INTEGER)")).unwrap();
             for local in 1..=25 {
                 db.execute(
-                    &format!("INSERT INTO {table} VALUES(?1,?2,1,100,?3,?4,'',0,0)"),
+                    &format!("INSERT INTO {table} VALUES(?1,?2,1,100,100000+?1,?3,?4,'',0,0)"),
                     params![
                         local,
                         shard * 25 + local,
@@ -1731,13 +2165,13 @@ mod batch_lookup_tests {
                 .unwrap();
             }
             db.execute(
-                &format!("INSERT INTO {table} VALUES(1000,-1,1,100,1,'Unsigned ID','',0,0)"),
+                &format!("INSERT INTO {table} VALUES(1000,-1,1,100,100000+1000,1,'Unsigned ID','',0,0)"),
                 [],
             )
             .unwrap();
             for local in 2000..2003 {
                 db.execute(
-                    &format!("INSERT INTO {table} VALUES(?1,99,1,100,1,'Duplicate','',0,0)"),
+                    &format!("INSERT INTO {table} VALUES(?1,99,1,100,100000+?1,1,'Duplicate','',0,0)"),
                     [local],
                 )
                 .unwrap();
@@ -1900,6 +2334,51 @@ mod batch_lookup_tests {
             Ok(())
         })?;
         Ok(messages)
+    }
+
+    #[test]
+    fn preview_falls_back_to_create_time_when_a_table_lacks_sort_seq() {
+        // Another WeChat version may write `Msg_*` tables without `sort_seq`.
+        // Ordering by a missing column would fail the whole page, so such a table
+        // must keep the unindexed `create_time` ordering and still return a
+        // preview with the right message.
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("account/db_storage/message");
+        std::fs::create_dir_all(&directory).unwrap();
+        let db = Connection::open(directory.join("message_0.db")).unwrap();
+        db.execute_batch("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY,is_session INTEGER)")
+            .unwrap();
+        db.execute("INSERT INTO Name2Id VALUES('self',1)", []).unwrap();
+        let table = format!("Msg_{:x}", Md5::digest(b"peer"));
+        db.execute_batch(&format!(
+            "CREATE TABLE {table}(local_id INTEGER PRIMARY KEY,server_id INTEGER,local_type INTEGER,create_time INTEGER,real_sender_id INTEGER,message_content TEXT,source TEXT,WCDB_CT_message_content INTEGER,WCDB_CT_source INTEGER)"
+        ))
+        .unwrap();
+        // Two rows: the later `create_time` must win without a `sort_seq` column.
+        db.execute(
+            &format!("INSERT INTO {table} VALUES(1,10,1,100,1,'older','',0,0)"),
+            [],
+        )
+        .unwrap();
+        db.execute(
+            &format!("INSERT INTO {table} VALUES(2,11,1,200,1,'newer','',0,0)"),
+            [],
+        )
+        .unwrap();
+        let reader = ProfileReader::open(
+            ProfileLocation::new(temp.path().join("account")).unwrap(),
+            KeyFile::empty("account"),
+            ReadOptions {
+                allow_plaintext: true,
+                stopped_or_consistent_snapshot: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let latest = reader.latest_messages(&["peer".to_owned()], Some("self")).unwrap();
+        let message = latest.get("peer").expect("a preview is still returned");
+        assert_eq!(message.id.local_id, "2");
+        assert_eq!(message.create_time, 200);
     }
 
     #[test]

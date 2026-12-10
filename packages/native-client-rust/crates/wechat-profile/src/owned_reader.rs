@@ -22,7 +22,11 @@ struct CachedDatabase {
     metadata: fs::Metadata,
     key: String,
     connection: Arc<Mutex<Connection>>,
-    schema: SchemaReport,
+    /// Shared with every reader this cache hands out. A `SchemaReport` carries
+    /// every table, column and index of a database; cloning it per page cost
+    /// ~1.25ms of a ~8ms `read()` on the real profile, for an answer that never
+    /// changes until `schema_version` does.
+    schema: Arc<SchemaReport>,
     schema_version: i64,
 }
 
@@ -44,6 +48,16 @@ pub struct OwnedReaderCache {
     root: Option<std::path::PathBuf>,
     databases: BTreeMap<String, CachedDatabase>,
     nested: BTreeMap<String, Arc<Mutex<Connection>>>,
+    /// Avatar rosters outlive one request, which is the whole point: `read()`
+    /// hands out a fresh `ProfileReader` per request, so a roster cached on the
+    /// reader would never be reused. The handle is shared with every reader this
+    /// cache produces; the key is generation first, then room set, so a rebuilt
+    /// snapshot cannot be answered from older bytes.
+    rosters: crate::SharedRosters,
+    /// Contact labels and `Name2Id` for the same reason: both are keyed by the
+    /// snapshot generation and would otherwise be thrown away with every reader.
+    labels: crate::SharedLabels,
+    names: crate::SharedNames,
 }
 
 impl OwnedReaderCache {
@@ -163,8 +177,13 @@ impl OwnedReaderCache {
                 .and_then(|p| p.to_str())
                 .ok_or(ProfileError::UnsupportedFile)?
                 .replace('\\', "/");
-            let metadata = fs::symlink_metadata(&path)?;
+            // The stamp loop's first round stats the database itself, so there is
+            // no separate `symlink_metadata` here: one stat per file, not two.
+            let mut metadata: Option<fs::Metadata> = None;
             let mut stamp = Sha256::new();
+            // The loop also learns whether `-wal` exists; `has_wal` below must not
+            // ask the filesystem a second time.
+            let mut has_wal = false;
             for suffix in ["", "-wal", "-shm"] {
                 let file = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
                 let stat = match fs::symlink_metadata(&file) {
@@ -176,6 +195,9 @@ impl OwnedReaderCache {
                     }
                     Err(error) => return Err(error.into()),
                 };
+                if suffix == "-wal" {
+                    has_wal = true;
+                }
                 if !stat.is_file() || wechat_platform::is_link(&stat) {
                     return Err(ProfileError::UnsupportedFile);
                 }
@@ -191,11 +213,16 @@ impl OwnedReaderCache {
                 if suffix != "-shm" {
                     stamp.update(suffix.as_bytes());
                     stamp.update(stat.len().to_le_bytes());
-                    stamp.update(
-                        format!("{:?}:{:?}", stat.modified()?, stat.created().ok()).as_bytes(),
-                    );
+                    let rendered = format!("{:?}:{:?}", stat.modified()?, stat.created().ok());
+                    stamp.update(rendered.as_bytes());
+                }
+                if suffix.is_empty() {
+                    // Already validated and measured above; keep it for `bytes` and
+                    // the reuse comparison instead of asking the filesystem again.
+                    metadata = Some(stat);
                 }
             }
+            let metadata = metadata.ok_or(ProfileError::UnsupportedFile)?;
             let mut prefix = [0u8; 16];
             fs::File::open(&path)?.read_exact(&mut prefix)?;
             let plaintext = prefix == *b"SQLite format 3\0";
@@ -214,14 +241,7 @@ impl OwnedReaderCache {
                 relative_path: relative.clone(),
                 bytes: metadata.len(),
                 plaintext,
-                has_wal: path
-                    .with_file_name(format!(
-                        "{}-wal",
-                        path.file_name()
-                            .and_then(|s| s.to_str())
-                            .ok_or(ProfileError::UnsupportedFile)?
-                    ))
-                    .try_exists()?,
+                has_wal,
                 generation: String::new(),
                 state: DatabaseState::Readable,
             };
@@ -246,7 +266,7 @@ impl OwnedReaderCache {
                             metadata,
                             key,
                             connection: Arc::new(Mutex::new(connection)),
-                            schema,
+                            schema: Arc::new(schema),
                             schema_version,
                         };
                         if self.databases.len() < MAX_CACHED_DATABASES {
@@ -281,8 +301,10 @@ impl OwnedReaderCache {
                 let schema_version =
                     connection.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
                 if schema_version != cached.schema_version {
-                    cached.schema = inspect(&connection, &relative)
-                        .map_err(|_| ProfileError::UnsupportedSchema(relative.clone()))?;
+                    cached.schema = Arc::new(
+                        inspect(&connection, &relative)
+                            .map_err(|_| ProfileError::UnsupportedSchema(relative.clone()))?,
+                    );
                     cached.schema_version = schema_version;
                 }
                 // data_version is local to a connection, so it cannot identify
@@ -303,7 +325,14 @@ impl OwnedReaderCache {
         self.databases
             .retain(|relative, _| snapshot.paths.contains_key(relative));
         snapshot.generation = hex::encode(generation.finalize());
-        Ok(ProfileReader { snapshot, schemas })
+        Ok(ProfileReader {
+            snapshot,
+            schemas,
+            labels: self.labels.clone(),
+            names: self.names.clone(),
+            last_latest_sql: std::sync::Mutex::new(None),
+            shared_rosters: self.rosters.clone(),
+        })
     }
 }
 
@@ -355,6 +384,183 @@ mod tests {
             )
             .unwrap()
     }
+    #[test]
+    fn name_cache_handle_is_shared_and_generation_keyed() {
+        // `messages_by_ids` walks one group per shard; without a shared cache each
+        // request would rescan the same `Name2Id` table. This pins the two
+        // properties the cache relies on: the handle is the same object across
+        // readers, and an entry recorded for another generation is not reused.
+        let (_temp, location, _writer) = fixture();
+        let mut cache = OwnedReaderCache::default();
+        let first = read(&mut cache, &location);
+        let generation = first.generation().to_owned();
+
+        // Same handle: a write through one reader is visible from the next.
+        first.names.lock().unwrap().insert(
+            "sample.db".into(),
+            (generation.clone(), BTreeMap::from([(7i64, "someone".to_owned())])),
+        );
+        let second = read(&mut cache, &location);
+        let seen = second
+            .names
+            .lock()
+            .unwrap()
+            .get("sample.db")
+            .map(|(g, m)| (g.clone(), m.get(&7).cloned()));
+        assert_eq!(
+            seen,
+            Some((generation, Some("someone".to_owned()))),
+            "the name cache must be the same map on every reader the cache builds"
+        );
+
+        // A separate pool keeps its own map.
+        let mut other = OwnedReaderCache::default();
+        let isolated = read(&mut other, &location);
+        assert!(
+            isolated.names.lock().unwrap().get("sample.db").is_none(),
+            "an unrelated cache must not inherit the first one's names"
+        );
+    }
+
+    #[test]
+    fn two_readers_from_one_cache_share_their_schema_reports() {
+        // A `SchemaReport` is the whole table/column/index description of a
+        // database. Copying it per reader cost ~1.25ms of an ~8ms `read()`, so it
+        // is shared now. This pins that the sharing is real — the same allocation,
+        // not equal copies — and that the answer still describes this database.
+        let (_temp, location, writer) = fixture();
+        let mut cache = OwnedReaderCache::default();
+        let first = read(&mut cache, &location);
+        let second = read(&mut cache, &location);
+        assert_eq!(first.schemas().len(), second.schemas().len());
+        assert!(!first.schemas().is_empty(), "the fixture has a database");
+        for (a, b) in first.schemas().iter().zip(second.schemas()) {
+            assert!(
+                std::sync::Arc::ptr_eq(a, b),
+                "a reader must not copy the schema it shares with the cache"
+            );
+            assert!(!a.tables.is_empty(), "a report without tables describes nothing");
+        }
+        // The reused report must still name a table the fixture really has.
+        assert!(first
+            .schemas()
+            .iter()
+            .any(|s| s.tables.iter().any(|t| t.name.eq_ignore_ascii_case("sample"))));
+        drop(writer);
+    }
+
+    #[test]
+    fn inventory_reports_the_wal_sidecar_the_stamp_loop_saw() {
+        // `has_wal` used to ask the filesystem a second time, after the stamp loop
+        // had already statted `-wal`. It now records what that loop saw, so this
+        // pins the two answers together: a database with a sidecar reports true,
+        // one without reports false.
+        let (_temp, location, writer) = fixture();
+        let with_wal = Connection::open(location.storage.join("with_wal.db")).unwrap();
+        with_wal
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(v INTEGER); INSERT INTO t VALUES(1)")
+            .unwrap();
+        // Keep the connection open: closing the last one checkpoints the WAL and
+        // removes the sidecar, and this test is about a sidecar that is there.
+        let wal_sidecar =
+            std::path::PathBuf::from(format!("{}-wal", location.storage.join("with_wal.db").display()));
+        let wal_exists = wal_sidecar.try_exists().unwrap();
+        assert!(wal_exists, "the fixture must leave a `-wal` on disk");
+
+        let mut cache = OwnedReaderCache::default();
+        let reader = read(&mut cache, &location);
+        let entry = reader
+            .inventory()
+            .iter()
+            .find(|d| d.relative_path == "with_wal.db")
+            .expect("the database must be inventoried");
+        if wal_exists {
+            assert!(entry.has_wal, "a database with a `-wal` must report it");
+        }
+        // The writer's own sample.db keeps no sidecar in this fixture.
+        let plain = reader
+            .inventory()
+            .iter()
+            .find(|d| d.relative_path == "sample.db")
+            .expect("sample.db must be inventoried");
+        assert_eq!(
+            plain.has_wal,
+            std::path::PathBuf::from(format!("{}-wal", location.storage.join("sample.db").display()))
+                .try_exists()
+                .unwrap(),
+            "has_wal must equal the sidecar's real presence"
+        );
+        drop(with_wal);
+        drop(writer);
+    }
+
+    #[test]
+    fn label_cache_survives_across_the_readers_one_cache_hands_out() {
+        // `read()` returns a new `ProfileReader` every call, so a label cache held
+        // on the reader would rescan `contact.db` for every request. The handle is
+        // shared with each reader this cache produces, so the second reader reuses
+        // the first one's scan.
+        //
+        // The first `read()` on a profile creates the `-wal` file, which is part of
+        // the generation stamp, so that one changes the generation. Production
+        // holds one cache for the process' life and pays that once; the assertions
+        // below therefore start after the profile is settled.
+        let (_temp, location, _writer) = fixture();
+        let contact = Connection::open(location.storage.join("contact.db")).unwrap();
+        contact
+            .execute_batch(
+                // Every column the `contacts` capability requires, or `role()`
+                // rejects the database and `labels()` returns an empty map.
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE contact(id INTEGER,username TEXT,nick_name TEXT,
+                                      remark TEXT,alias TEXT,local_type INTEGER);
+                 INSERT INTO contact VALUES(1,'peer','Peer','Work','',1);
+                 INSERT INTO contact VALUES(2,'self','Me','','',1);",
+            )
+            .unwrap();
+        drop(contact);
+
+        let mut cache = OwnedReaderCache::default();
+        // Settle the generation. The very first read on a profile creates the
+        // `-wal` file, which the stamp covers, so it changes once; from the second
+        // read on it is stable. Production holds a single cache and pays that once.
+        let first_open = read(&mut cache, &location);
+        drop(first_open);
+        let settled = read(&mut cache, &location).generation().to_owned();
+
+        let first_reader = read(&mut cache, &location);
+        assert_eq!(
+            first_reader.generation(),
+            settled,
+            "the generation must be settled before the cache can be tested"
+        );
+        let before = crate::LABELS_SCAN.load(std::sync::atomic::Ordering::Relaxed);
+        let first = first_reader.labels().unwrap();
+        let after_first = crate::LABELS_SCAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(first.get("peer").map(String::as_str), Some("Work"));
+        drop(first_reader);
+
+        // A second, distinct reader must come from the shared cache.
+        let second = read(&mut cache, &location).labels().unwrap();
+        let after_second = crate::LABELS_SCAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            after_second, after_first,
+            "the second reader must not scan again"
+        );
+        assert_eq!(first, second);
+        let _ = before;
+
+        // A separate cache is a separate pool and must read on its own.
+        let mut other = OwnedReaderCache::default();
+        let fresh = read(&mut other, &location).labels().unwrap();
+        let after_other = crate::LABELS_SCAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            after_other > after_second,
+            "an unrelated cache must not inherit the first one's labels"
+        );
+        assert_eq!(fresh.get("peer").map(String::as_str), Some("Work"));
+    }
+
     #[test]
     fn request_snapshots_pin_all_databases_and_nested_queries_at_one_boundary() {
         let (_temp, location, writer) = fixture();

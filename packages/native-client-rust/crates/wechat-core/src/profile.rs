@@ -175,8 +175,11 @@ impl Core {
     }
     pub fn profile_schema(&self, account: &str) -> Result<Value> {
         let reader = self.profile_reader_owned(account)?;
+        // `schemas()` hands out shared handles; serialization needs the reports.
+        let schemas: Vec<&wechat_profile::SchemaReport> =
+            reader.schemas().iter().map(|s| &**s).collect();
         Ok(
-            json!({"accountId":account,"sourceGeneration":reader.generation(),"schemas":reader.schemas(),"coverage":reader.coverage()}),
+            json!({"accountId":account,"sourceGeneration":reader.generation(),"schemas":schemas,"coverage":reader.coverage()}),
         )
     }
     pub fn threads(&self, account: &str, q: &ListQuery) -> Result<Value> {

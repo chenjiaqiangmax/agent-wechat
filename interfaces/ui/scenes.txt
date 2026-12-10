@@ -4,6 +4,8 @@
 # Format: ITEM | ATTRIBUTES | DESCRIPTION
 scene account-list | route /{server}/accounts, viewports desktop+narrow | The accounts on a hub: one signed in and one that still needs a QR code.
 scene add-contact | route /{server}/{account}/contacts, viewports desktop+narrow+compact | The shared contact card with a greeting and privacy choices before sending a friend request.
+scene broadcast-empty | route /{server}/{account}/broadcast, viewports desktop+narrow | Scheduled group messages before any task exists, offering the button that starts one.
+scene broadcast-tasks | route /{server}/{account}/broadcast, viewports desktop+narrow | Two scheduled group messages with different schedules, their groups and the result of the last run.
 scene call-conference-grid | route /{server}/{account}/chats/{thread}, viewports desktop | An active group video conference in the Theater overlay with multi-participant tiles, mute/unknown indicators and Invite action.
 scene call-group-picker | route /{server}/{account}/chats/{thread}, viewports desktop | A group chat with an active conference join bar below the header and the group call invitee picker modal open.
 scene call-incoming-offer | route /{server}/{account}/chats/{thread}, viewports desktop+narrow | An incoming video call toast above a direct conversation with Answer video, Audio only, Decline and ringtone mute.

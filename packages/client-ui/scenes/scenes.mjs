@@ -2328,4 +2328,84 @@ scenes.push(
       await expect(page.getByRole("link", { name: "Open GitHub Issue" })).toBeVisible();
     },
   },
+  // Scheduled group messages: the empty list, and a row carrying its own
+  // schedule, groups and last result.
+  {
+    name: "broadcast-empty",
+    route: "broadcast",
+    description: "Scheduled group messages before any task exists, offering the button that starts one.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      await page.route("**/v1/accounts/*/broadcast-tasks*", route =>
+        route.fulfill({ json: { items: [] } }),
+      );
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("heading", { name: "Scheduled messages" })).toBeVisible();
+      await expect(page.getByText("No scheduled messages yet.")).toBeVisible();
+      await expect(page.getByRole("button", { name: "New task" })).toBeVisible();
+    },
+  },
+  {
+    name: "broadcast-tasks",
+    route: "broadcast",
+    description: "Two scheduled group messages with different schedules, their groups and the result of the last run.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      await page.route("**/v1/accounts/*/broadcast-tasks*", route =>
+        route.fulfill({
+          json: {
+            items: [
+              {
+                id: "task-morning",
+                enabled: true,
+                scheduleKind: "daily",
+                timeOfDay: "09:00",
+                weekdays: "",
+                text: "Good morning",
+                attachment: null,
+                targets: ["1@chatroom", "2@chatroom"],
+                createdAt: "2026-11-28T09:00:00+00:00",
+                updatedAt: "2026-11-28T09:00:00+00:00",
+                lastRunAt: 1795000000,
+                nextRunAt: 1795086400,
+                lastResult: {
+                  at: 1795000000,
+                  scheduledAt: 1795000000,
+                  results: [
+                    { threadId: "1@chatroom", ok: true, reason: null },
+                    { threadId: "2@chatroom", ok: false, reason: "auth_required" },
+                  ],
+                },
+              },
+              {
+                id: "task-weekly",
+                enabled: false,
+                scheduleKind: "weekly",
+                timeOfDay: "20:15",
+                weekdays: "1,3,5",
+                text: "Weekly note",
+                attachment: null,
+                targets: ["3@chatroom"],
+                createdAt: "2026-11-28T09:00:00+00:00",
+                updatedAt: "2026-11-28T09:00:00+00:00",
+                lastRunAt: null,
+                nextRunAt: 1795172800,
+                lastResult: null,
+              },
+            ],
+          },
+        }),
+      );
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByText("Every day 09:00")).toBeVisible();
+      await expect(page.getByText("Every week Mon, Wed, Fri 20:15")).toBeVisible();
+      await expect(page.getByText("1/2 succeeded")).toBeVisible();
+    },
+  },
 );

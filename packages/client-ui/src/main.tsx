@@ -3,6 +3,7 @@ import "./contact-requests.css";
 import { ConversationRow } from "./conversation-row.tsx";
 import { ConversationFilterBar } from "./conversation-filter-bar.tsx";
 import { conversationCategory, conversationUnreadCounts, savedConversationCategories } from "./conversation-filters.ts";
+import { blobPart } from "./blob-part.ts";
 import { ThreadPinSwitch, useThreadPinPreview } from "./thread-pinning.tsx";
 import { ThreadNotifications } from "./thread-notifications.tsx";
 import { emojiText } from "./emoji-text.ts";
@@ -17,6 +18,8 @@ import {
 import { desktop, desktopCallActions, desktopConnect, desktopInvoke, desktopNotifications, installDesktopLinks, type DesktopSession } from "./desktop.ts";
 import { DesktopWelcome, DesktopPreferences } from "./desktop-ui.tsx";
 import { LocalCacheSettings } from "./local-cache-settings.tsx";
+import { BroadcastPage } from "./broadcast-page.tsx";
+import { CowagentPage } from "./cowagent-page.tsx";
 import { GroupSettings } from "./group-settings.tsx";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
@@ -882,7 +885,7 @@ function Login({
             if (controller.signal.aborted) return;
             if (url) URL.revokeObjectURL(url);
             url = URL.createObjectURL(
-              new Blob([new Uint8Array(bytes).buffer], { type: "image/png" }),
+              new Blob([blobPart(bytes)], { type: "image/png" }),
             );
             setQr(url);
             setQrShown(true);
@@ -1184,6 +1187,10 @@ function Chats({
   if (isViewRoute(route)) lastView.current = route;
   const view = isViewRoute(route) ? route : lastView.current;
   const section = view.name === "contacts" || view.name === "friend-requests" ? "contacts" : "chats";
+  // The broadcast page is its own screen; it keeps the chat list untouched.
+  const broadcast = view.name === "broadcast";
+  // The CowAgent channel is its own account-level screen, like broadcast.
+  const cowagent = view.name === "cowagent";
   const routeThread = "thread" in view ? view.thread : null;
   const mobile = routeThread !== null || view.name === "friend-requests";
   const details = view.name === "info";
@@ -1581,6 +1588,22 @@ function Chats({
           <Icon name="people" />
           {requests.count>0 && <span className="contact-request-badge" aria-label={t("contactsUi.needsReview",{count:requests.count})}>{requests.count}</span>}
         </button>
+        <button
+          className={`nav-btn ${broadcast ? "active" : ""}`}
+          aria-label={t("main.broadcast")}
+          title={t("main.broadcast")}
+          onClick={() => router.push({ name: "broadcast", ...here })}
+        >
+          <Icon name="clock" />
+        </button>
+        <button
+          className={`nav-btn ${cowagent ? "active" : ""}`}
+          aria-label={t("main.cowagent")}
+          title={t("main.cowagent")}
+          onClick={() => router.push({ name: "cowagent", ...here })}
+        >
+          <Icon name="sparkles" />
+        </button>
         <div className="rail-spacer" />
         <button
           className="nav-btn"
@@ -1705,7 +1728,7 @@ function Chats({
           )}
         </div>
       </aside>
-      {view.name==="friend-requests" ? <FriendRequests connection={connection} account={state.account!} requests={requests} review={setRequestSelection} back={()=>router.push({name:"contacts",...here})}/> : <main className="workspace">
+      {broadcast ? <BroadcastPage client={connection.session.client} account={state.account!}/> : cowagent ? <CowagentPage client={connection.session.client} account={state.account!}/> : view.name==="friend-requests" ? <FriendRequests connection={connection} account={state.account!} requests={requests} review={setRequestSelection} back={()=>router.push({name:"contacts",...here})}/> : <main className="workspace">
         <header className="chat-header">
           <Button
             icon="back"
@@ -2774,7 +2797,7 @@ function Details({
         />
       )}
       {state.account && <ThreadNotifications key={state.account+threadId} connection={connection} account={state.account} threadId={threadId} />}
-      {state.account && !threadId.endsWith("@chatroom") && threadId!=="filehelper" && threadId!==state.accounts.find(a=>a.id===state.account)?.ownUsername && state.contacts.some(c=>c.id===threadId) && <ContactDetails connection={connection} account={state.account} id={threadId} name={name}/>}
+      {state.account && !threadId.endsWith("@chatroom") && threadId!=="filehelper" && threadId!==state.accounts.find(a=>a.id===state.account)?.ownUsername && (state.contacts.some(c=>c.id===threadId) || state.threads.some(t=>t.id===threadId)) && <ContactDetails connection={connection} account={state.account} id={threadId} name={name}/>}
       {state.account && threadId.endsWith("@chatroom") && (
         <GroupSettings
           connection={connection}

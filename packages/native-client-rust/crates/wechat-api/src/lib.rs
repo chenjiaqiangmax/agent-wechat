@@ -1,7 +1,9 @@
 //! Authenticated, account-scoped native daemon API.
 mod actions;
+mod broadcast_tasks;
 
 mod calls;
+mod cowagent;
 #[cfg(test)]
 mod calls_interface_tests;
 mod contact_requests;
@@ -708,6 +710,10 @@ async fn create_account(
     let account = app
         .core
         .create_account_with_alias(&id, input.alias.as_deref())?;
+    // A new account has no workers yet: `start_workers` ran before it existed,
+    // and the broadcast scheduler would never look at its tasks. The call is
+    // idempotent, so accounts that already run keep their one set of workers.
+    app.core.start_workers()?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::to_value(account).map_err(anyhow::Error::from)?),
@@ -1456,6 +1462,8 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .api_route("/v1/accounts/{a}/events/stream", get(stream))
         .api_route("/v1/accounts/{a}/consumers/{consumer}/ack", post(ack))
         .layer(DefaultBodyLimit::max(128 * 1024))
+        .merge(broadcast_tasks::routes())
+        .merge(cowagent::routes())
         .merge(media::routes())
         .merge(stickers::routes())
         .merge(actions::routes())
@@ -2830,6 +2838,311 @@ mod tests {
         )
     }
     #[tokio::test]
+    async fn cowagent_settings_are_per_account_write_only_for_the_key_and_need_admin() {
+        let (_temp, core, app) = setup();
+        let read = "synthetic-read-cowagent-token-1234";
+        let admin = "synthetic-admin-cowagent-token-123";
+        for (token, scope) in [(read, "read"), (admin, "admin")] {
+            core.store
+                .issue_token(
+                    scope,
+                    &format!("{:x}", Sha256::digest(token)),
+                    &["one".into(), "two".into()],
+                    &[scope.into()],
+                    None,
+                )
+                .unwrap();
+        }
+        let path = "/v1/accounts/one/cowagent";
+        // Nothing configured: an inert row, not an error, and no key.
+        let (status, before) = call(app.clone(), "GET", path, Some(read), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before["enabled"], false);
+        assert_eq!(before["endpoint"], "");
+        assert_eq!(before["apiKeyPresent"], false);
+        assert_eq!(before["allowlist"], json!([]));
+        // Reading is enough to look, writing is not.
+        assert_eq!(
+            call(
+                app.clone(),
+                "PUT",
+                path,
+                Some(read),
+                Some(json!({
+                    "enabled": true,
+                    "endpoint": "http://127.0.0.1:9876",
+                    "allowlist": ["wxid_alice"],
+                    "apiKey": "secret",
+                }))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        // A bad address is refused while the page is still open.
+        assert_eq!(
+            call(
+                app.clone(),
+                "PUT",
+                path,
+                Some(admin),
+                Some(json!({"enabled": true, "endpoint": "127.0.0.1:9876"}))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, saved) = call(
+            app.clone(),
+            "PUT",
+            path,
+            Some(admin),
+            Some(json!({
+                "enabled": true,
+                "endpoint": "http://127.0.0.1:9876/v1/chat/completions",
+                "allowlist": ["wxid_alice", "123@chatroom"],
+                "apiKey": "sk-cow-test",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["enabled"], true);
+        // The pasted chat address is stored as the base the worker appends to.
+        assert_eq!(saved["endpoint"], "http://127.0.0.1:9876");
+        assert_eq!(saved["apiKeyPresent"], true);
+        assert_eq!(saved["allowlist"], json!(["wxid_alice", "123@chatroom"]));
+        // The key is in the response at no point, in any shape.
+        assert!(saved.get("apiKey").is_none());
+        assert!(!saved.to_string().contains("sk-cow-test"));
+        // It is stored sealed, not as the literal the caller sent.
+        let sealed = core.store.cowagent_api_key_sealed("one").unwrap().unwrap();
+        assert!(!sealed.windows(10).any(|w| w == b"sk-cow-test"));
+        // The other account is untouched by everything above.
+        let (_, other) = call(
+            app.clone(),
+            "GET",
+            "/v1/accounts/two/cowagent",
+            Some(read),
+            None,
+        )
+        .await;
+        assert_eq!(other["enabled"], false);
+        assert_eq!(other["apiKeyPresent"], false);
+        assert_eq!(other["allowlist"], json!([]));
+        // Omitting apiKey keeps the stored one; an empty string clears it.
+        let (_, kept) = call(
+            app.clone(),
+            "PUT",
+            path,
+            Some(admin),
+            Some(json!({
+                "enabled": true,
+                "endpoint": "http://127.0.0.1:9876",
+                "allowlist": ["wxid_alice"],
+            })),
+        )
+        .await;
+        assert_eq!(kept["apiKeyPresent"], true);
+        let (_, cleared) = call(
+            app.clone(),
+            "PUT",
+            path,
+            Some(admin),
+            Some(json!({
+                "enabled": true,
+                "endpoint": "http://127.0.0.1:9876",
+                "allowlist": ["wxid_alice"],
+                "apiKey": "",
+            })),
+        )
+        .await;
+        assert_eq!(cleared["apiKeyPresent"], false);
+        assert_eq!(core.store.cowagent_api_key_sealed("one").unwrap(), None);
+    }
+
+    /// The log is per account, newest first, and pages by id rather than offset.
+    ///
+    /// Both halves are falsifiable: a shared table would show `one`'s rows under
+    /// `two`, and an offset page would repeat or skip a row once a new call
+    /// landed between two requests.
+    #[tokio::test]
+    async fn cowagent_calls_page_backwards_and_stay_within_one_account() {
+        let (_temp, core, app) = setup();
+        let read = "synthetic-read-cowagent-calls-token-1";
+        core.store
+            .issue_token(
+                "read",
+                &format!("{:x}", Sha256::digest(read)),
+                &["one".into(), "two".into()],
+                &["read".into()],
+                None,
+            )
+            .unwrap();
+        let write = |account: &'static str, source: wechat_store::CowagentCallSource, ok: bool| {
+            core.store
+                .append_cowagent_call(&wechat_store::CowagentCallInput {
+                    account,
+                    source,
+                    thread_id: Some("wxid_alice"),
+                    message_id: Some("msg_1"),
+                    endpoint: "http://127.0.0.1:9876",
+                    request_text: "你好",
+                    response_text: ok.then_some("在"),
+                    status: if ok {
+                        wechat_store::CowagentCallStatus::Ok
+                    } else {
+                        wechat_store::CowagentCallStatus::Failed
+                    },
+                    error: (!ok).then_some("cowagent_timeout"),
+                    duration_ms: 42,
+                })
+                .unwrap();
+        };
+        for ok in [true, false, true] {
+            write("one", wechat_store::CowagentCallSource::Reply, ok);
+        }
+        write("two", wechat_store::CowagentCallSource::Test, true);
+        write("one", wechat_store::CowagentCallSource::Test, true);
+
+        // Page one: the newest two of this account only.
+        let (status, first) = call(
+            app.clone(),
+            "GET",
+            "/v1/accounts/one/cowagent/calls?limit=2",
+            Some(read),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let items = first["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        // Account two's test call is not in `one`'s log.
+        assert!(items.iter().all(|row| row["threadId"] == "wxid_alice"));
+        // Newest first: the last write is the first row.
+        assert_eq!(items[0]["source"], "test");
+        assert_eq!(items[0]["status"], "ok");
+        let next_before = first["nextBefore"].as_i64().expect("another page exists");
+
+        // A call arriving between two requests must not shift the second page.
+        write("one", wechat_store::CowagentCallSource::Reply, true);
+        let (status, second) = call(
+            app.clone(),
+            "GET",
+            &format!("/v1/accounts/one/cowagent/calls?limit=2&before={next_before}"),
+            Some(read),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let items = second["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "the second page still holds the older rows");
+        // The failed call is in here, with its reason kept verbatim.
+        let failed = items
+            .iter()
+            .find(|row| row["status"] == "failed")
+            .expect("the failed call is on the second page");
+        assert_eq!(failed["error"], "cowagent_timeout");
+        assert_eq!(failed["responseText"], Value::Null);
+        assert_eq!(failed["durationMs"], 42);
+        // Two older rows remain, so the second page already is the last one.
+        assert_eq!(
+            second["nextBefore"],
+            Value::Null,
+            "the older rows all fit on one page"
+        );
+
+        // The other account sees only its own call.
+        let (_, other) = call(
+            app.clone(),
+            "GET",
+            "/v1/accounts/two/cowagent/calls?limit=50",
+            Some(read),
+            None,
+        )
+        .await;
+        let others = other["items"].as_array().unwrap();
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0]["source"], "test");
+    }
+
+    /// A test never changes the stored policy, and needs `admin` because it
+    /// spends the account's key.
+    #[tokio::test]
+    async fn cowagent_test_calls_an_endpoint_without_saving_it() {
+        let (_temp, core, app) = setup();
+        let read = "synthetic-read-cowagent-test-token-1";
+        let admin = "synthetic-admin-cowagent-test-token";
+        for (token, scope) in [(read, "read"), (admin, "admin")] {
+            core.store
+                .issue_token(
+                    scope,
+                    &format!("{:x}", Sha256::digest(token)),
+                    &["one".into()],
+                    &[scope.into()],
+                    None,
+                )
+                .unwrap();
+        }
+        let saved = json!({
+            "enabled": true,
+            "endpoint": "http://127.0.0.1:1",
+            "allowlist": ["wxid_alice"],
+            "apiKey": "sk-cow-test",
+        });
+        let (status, _) = call(app.clone(), "PUT", "/v1/accounts/one/cowagent", Some(admin), Some(saved)).await;
+        assert_eq!(status, StatusCode::OK);
+        let before = core.store.cowagent_settings("one").unwrap();
+
+        // Reading a test is not allowed; it spends the key.
+        assert_eq!(
+            call(
+                app.clone(),
+                "POST",
+                "/v1/accounts/one/cowagent/test",
+                Some(read),
+                Some(json!({"endpoint": "http://127.0.0.1:1"})),
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        // A dead port is a failed test, not a broken daemon: the answer carries
+        // the reason so the page can show it.
+        let (status, outcome) = call(
+            app.clone(),
+            "POST",
+            "/v1/accounts/one/cowagent/test",
+            Some(admin),
+            Some(json!({"endpoint": "http://127.0.0.1:1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(outcome["ok"], false);
+        assert!(outcome["error"].as_str().is_some_and(|e| !e.is_empty()));
+        assert!(outcome["durationMs"].as_i64().unwrap_or(-1) >= 0);
+
+        // The policy is exactly what it was, and the test is now in the log.
+        let after = core.store.cowagent_settings("one").unwrap();
+        assert_eq!(after.endpoint, before.endpoint);
+        assert_eq!(after.allowlist, before.allowlist);
+        assert_eq!(after.api_key_present, before.api_key_present);
+        let (_, page) = call(
+            app.clone(),
+            "GET",
+            "/v1/accounts/one/cowagent/calls",
+            Some(read),
+            None,
+        )
+        .await;
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["source"], "test");
+        assert_eq!(rows[0]["status"], "failed");
+        // No key is ever echoed, in any field.
+        assert!(!page.to_string().contains("sk-cow-test"));
+    }
+
+    #[tokio::test]
     async fn download_settings_require_account_scope_and_validate_without_touching_a_profile() {
         let (_temp, core, app) = setup();
         let read = "synthetic-read-policy-token-123456";
@@ -3017,9 +3330,19 @@ mod tests {
         let p = t.path().join("private/token");
         let first = provision_token(&p, true).unwrap();
         assert_eq!(first, provision_token(&p, true).unwrap());
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(provision_token(&p, true).is_err());
-        assert_eq!(fs::read_to_string(p).unwrap().trim(), first);
+        // Making a private file world-readable is a POSIX notion; Windows has
+        // no mode bits to relax here, so the relaxed-permission half is skipped.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(provision_token(&p, true).is_err());
+            assert_eq!(fs::read_to_string(&p).unwrap().trim(), first);
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(fs::read_to_string(&p).unwrap().trim(), first);
+        }
     }
     #[test]
     fn media_retry_errors_map_to_expected_http_statuses() {
