@@ -198,8 +198,25 @@ async fn run_now(
     // A manual run uses its own slot so it can never collide with the scheduled
     // one, and it rewrites last_result only.
     let slot = unix_seconds();
-    let mut results = Vec::new();
-    for thread in task.targets.clone() {
+    // Groups the profile says this account has left are dropped once up front,
+    // with one log event, instead of being attempted and refused per target.
+    let (sendable, skipped) =
+        wechat_core::broadcast_worker::filter_sendable_targets(&app.core, &a, &task.targets);
+    app.core.log_skipped_targets(&a, &task.id, &skipped);
+    let mut results: Vec<wechat_store::broadcast::BroadcastTargetResult> = skipped
+        .iter()
+        .map(|(thread, reason)| wechat_store::broadcast::BroadcastTargetResult {
+            thread_id: thread.clone(),
+            ok: false,
+            reason: Some(reason.clone()),
+        })
+        .collect();
+    // The scheduled worker pauses between targets so a long list does not flood
+    // the media queue; this route must hold the same beat for the same reason.
+    for (index, thread) in sendable.into_iter().enumerate() {
+        if index > 0 {
+            tokio::time::sleep(wechat_core::broadcast_worker::broadcast_gap()).await;
+        }
         let key = format!("broadcast-manual:{}:{}:{}", task.id, slot, thread);
         let outcome = app.core.send_broadcast_now(&a, &task, &thread, &key).await;
         results.push(wechat_store::broadcast::BroadcastTargetResult {

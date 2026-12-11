@@ -200,10 +200,10 @@ export class NativeWeChatClient {
     for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.byteLength; }
     return result;
   }
-  async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  async request<T>(path: string, init: RequestInit = {}, timeoutMs = this.timeoutMs): Promise<T> {
     // Paths are constructed by these methods, never supplied as caller URLs.
     if (!path.startsWith("v1/") || path.includes("://")) throw new Error("Invalid native API path");
-    const response = await this.response(path, init);
+    const response = await this.response(path, init, false, timeoutMs);
     if (response.status === 204) return undefined as T;
     return JSON.parse(new TextDecoder().decode(await this.readBounded(response))) as T;
   }
@@ -310,9 +310,16 @@ export class NativeWeChatClient {
   removeBroadcastTask(accountId: string, taskId: string, signal?: AbortSignal): Promise<{ removed: boolean }> {
     return this.request(`v1/accounts/${id(accountId)}/broadcast-tasks/${id(taskId)}`, { method: "DELETE", signal });
   }
-  /** Send a task now without changing when it next runs. */
+  /**
+   * Send a task now without changing when it next runs.
+   *
+   * The daemon paces the targets (a randomized pause between each one) so a
+   * long list cannot flood the media queue, which means the reply arrives only
+   * after the whole list. Its timeout therefore has to cover that pacing: an
+   * hour is the ceiling for the queue's own 60 targets at the widest gap.
+   */
   runBroadcastTask(accountId: string, taskId: string, signal?: AbortSignal): Promise<{ results: NativeBroadcastTargetResult[] }> {
-    return this.request(`v1/accounts/${id(accountId)}/broadcast-tasks/${id(taskId)}/run`, { method: "POST", body: "{}", signal });
+    return this.request(`v1/accounts/${id(accountId)}/broadcast-tasks/${id(taskId)}/run`, { method: "POST", body: "{}", signal }, 60 * 60000);
   }
   threads(accountId: string, options?: string | NativeListOptions): Promise<NativePage<NativeThread>> { return this.request(`v1/accounts/${id(accountId)}/threads${listQuery(options)}`); }
   contacts(accountId: string, options?: string | NativeContactListOptions, signal?: AbortSignal): Promise<NativePage<NativeContact>> { return this.request(`v1/accounts/${id(accountId)}/contacts${listQuery(options)}`, { signal }); }

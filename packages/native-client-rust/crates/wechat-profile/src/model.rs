@@ -130,7 +130,33 @@ pub struct Group {
     pub label: String,
     pub owner: Option<String>,
     pub announcement: Option<String>,
+    /// Official `contact.is_in_chat_room` for this group: 1 while the account is
+    /// in it, 2 once it has left or been removed. `None` when the group has no
+    /// contact row, and callers must read that as "unknown", never as "left":
+    /// a profile whose contact table cannot answer would otherwise silently
+    /// drop every target.
+    pub in_chat_room: Option<i64>,
     pub raw_fields: RawFields,
+}
+
+impl Group {
+    /// Whether the account is still in this group: `Some(false)` only when the
+    /// profile stores the official "left" value, `None` when the row cannot say.
+    /// A group whose state is unknown is never reported as left, so a caller
+    /// that filters on this can only drop groups the profile positively names.
+    pub fn is_in_group(&self) -> Option<bool> {
+        self.in_chat_room.map(in_chat_room_allows_send)
+    }
+}
+
+/// Whether a stored `contact.is_in_chat_room` still lets this account post:
+/// only the official value `2` means it left or was removed. Every other value,
+/// including a missing one, leaves the decision to the send itself.
+///
+/// One function for both the group list and the broadcast pre-check, so the two
+/// can never disagree about what "left" means.
+pub fn in_chat_room_allows_send(value: i64) -> bool {
+    value != 2
 }
 
 #[derive(Clone, Debug, Serialize)]

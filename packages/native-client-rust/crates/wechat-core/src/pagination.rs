@@ -748,7 +748,7 @@ impl Core {
                 }
                 "groups" => {
                     let page = reader.groups(&q)?;
-                    (page.items.into_iter().map(|g|json!({"id":g.username,"roomId":g.username,"displayName":g.label,"ownerId":g.owner,"announcement":g.announcement,"version":reader.generation()})).collect(),page.next_cursor)
+                    (page.items.into_iter().map(|g|json!({"id":g.username,"roomId":g.username,"displayName":g.label,"ownerId":g.owner,"announcement":g.announcement,"isInGroup":g.is_in_group(),"version":reader.generation()})).collect(),page.next_cursor)
                 }
                 "members" => {
                     let page = reader.group_members(subject.context("room required")?, &q)?;
