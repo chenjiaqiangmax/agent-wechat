@@ -20,3 +20,16 @@ export function toggleVisibleTargets(
     : [...new Set([...targets, ...visibleIds])];
 }
 
+/**
+ * 候选群列表：去掉已退出的群。
+ *
+ * `isInGroup === false` 是服务端从 profile 的 `is_in_chat_room=2` 读出来的「已退群/被移出」。
+ * `true` 与 `null`（那一行读不出状态）都保留：把「不知道」当成「已退」会让一个读不出资料的
+ * 账号把整张名单清空，也和服务端「只有明确读作已退才拒发」的判据对齐。
+ */
+export function selectableGroups<T extends { id: string; isInGroup?: boolean | null }>(
+  groups: readonly T[],
+): T[] {
+  return groups.filter((group) => group.isInGroup !== false);
+}
+

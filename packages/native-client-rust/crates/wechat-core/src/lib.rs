@@ -1,7 +1,7 @@
 //! Account coordination, durable intents and profile application barriers.
 mod account_network;
 mod async_bridge;
-mod broadcast_worker;
+pub mod broadcast_worker;
 mod business_contacts;
 pub mod call_types;
 

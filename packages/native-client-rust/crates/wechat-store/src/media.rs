@@ -649,6 +649,20 @@ impl Store {
         })
     }
 
+    /// How many media jobs are queued or running, which is exactly the count
+    /// `create_media_job` compares against its ceiling. A caller that waits for
+    /// this to fall is asking the same question the refusal asks, so the two can
+    /// never disagree about whether there is room.
+    pub fn pending_media_job_count(&self, account: &str) -> Result<usize> {
+        self.control(account, |db| {
+            let pending: u32 = db.query_row(
+                "SELECT count(*) FROM media_jobs WHERE state IN ('queued','running')",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(pending as usize)
+        })
+    }
     pub fn queued_media_jobs(&self, account: &str) -> Result<Vec<String>> {
         self.control(account, |db| {
             let mut q = db.prepare(
@@ -1864,6 +1878,82 @@ mod tests {
         }
     }
     #[test]
+    /// The water mark a caller waits on must be the same count the refusal uses:
+    /// queued plus running, and nothing else. Otherwise a broadcast could wait
+    /// on a number that never reaches the ceiling, or wait forever on one that
+    /// includes finished jobs.
+    #[test]
+    fn pending_count_matches_the_refusal_and_excludes_finished_jobs() {
+        let (_t, s) = setup();
+        assert_eq!(s.pending_media_job_count("test").unwrap(), 0);
+
+        // A queued job counts, and claiming it into `running` keeps counting.
+        s.create_media_job(
+            "test",
+            "job-queued",
+            "asset:one",
+            &"a".repeat(64),
+            "download",
+            &Value::Null,
+            b"x",
+        )
+        .unwrap();
+        assert_eq!(s.pending_media_job_count("test").unwrap(), 1);
+        assert!(s.claim_media_job("test", "job-queued").unwrap());
+        assert_eq!(
+            s.pending_media_job_count("test").unwrap(),
+            1,
+            "a running job is still pending"
+        );
+
+        // Cancelling a *runnning* job only asks it to stop: it stays pending
+        // until the worker ends it, so it must keep counting.
+        s.cancel_media_job("test", "job-queued").unwrap();
+        assert_eq!(
+            s.pending_media_job_count("test").unwrap(),
+            1,
+            "a running job asked to cancel is still pending"
+        );
+        let mut running = s.media_job("test", "job-queued").unwrap();
+        running.state = "cancelled".into();
+        s.save_media_job("test", &running).unwrap();
+        assert_eq!(s.pending_media_job_count("test").unwrap(), 0);
+
+        // A queued job cancelled before it starts is finished immediately.
+        s.create_media_job(
+            "test",
+            "job-three",
+            "asset:three",
+            &"c".repeat(64),
+            "download",
+            &Value::Null,
+            b"z",
+        )
+        .unwrap();
+        assert_eq!(s.pending_media_job_count("test").unwrap(), 1);
+        s.cancel_media_job("test", "job-three").unwrap();
+        assert_eq!(s.pending_media_job_count("test").unwrap(), 0);
+
+        // So is a completed one.
+        s.create_media_job(
+            "test",
+            "job-two",
+            "asset:two",
+            &"b".repeat(64),
+            "download",
+            &Value::Null,
+            b"y",
+        )
+        .unwrap();
+        assert_eq!(s.pending_media_job_count("test").unwrap(), 1);
+        s.claim_media_job("test", "job-two").unwrap();
+        let mut row = s.media_job("test", "job-two").unwrap();
+        row.state = "available".into();
+        row.phase = "completed".into();
+        s.save_media_job("test", &row).unwrap();
+        assert_eq!(s.pending_media_job_count("test").unwrap(), 0);
+    }
+
     fn queued_cancel_is_durable_and_claim_is_atomic() {
         let (_t, s) = setup();
         s.create_media_job(

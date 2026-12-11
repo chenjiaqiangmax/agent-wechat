@@ -214,7 +214,7 @@ impl Core {
     pub fn groups(&self, account: &str, q: &ListQuery) -> Result<Value> {
         let reader = self.profile_reader_owned(account)?;
         let page = reader.groups(q)?;
-        let mut items:Vec<_>=page.items.into_iter().map(|g|json!({"id":g.username,"roomId":g.username,"displayName":g.label,"ownerId":g.owner,"announcement":g.announcement})).collect();
+        let mut items:Vec<_>=page.items.into_iter().map(|g|json!({"id":g.username,"roomId":g.username,"displayName":g.label,"ownerId":g.owner,"announcement":g.announcement,"isInGroup":g.is_in_group()})).collect();
         self.classify_peers(&mut items, &reader)?;
         Ok(
             json!({"items":items,"nextCursor":page.next_cursor,"sourceGeneration":page.source_generation,"coverage":page.coverage}),

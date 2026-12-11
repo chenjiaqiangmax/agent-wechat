@@ -1745,7 +1745,10 @@ impl ProfileReader {
             _ => return Err(ProfileError::InvalidCursor),
         };
         let c = self.snapshot.open(self.role("contact.db", "groups")?)?;
-        let mut s=c.prepare("SELECT * FROM chat_room WHERE username>?1 AND (?2 IS NULL OR instr(username,?2)>0) ORDER BY username LIMIT ?3")?;
+        // The membership flag lives on `contact`, so it is joined in here
+        // rather than read per row: one statement keeps a page of groups
+        // consistent and costs no extra round trip.
+        let mut s=c.prepare("SELECT r.*,c.is_in_chat_room AS __in_chat_room FROM chat_room r LEFT JOIN contact c ON c.username=r.username WHERE r.username>?1 AND (?2 IS NULL OR instr(r.username,?2)>0) ORDER BY r.username LIMIT ?3")?;
         let records = s
             .query_map(params![after, q.search, n + 1], raw)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1773,6 +1776,7 @@ impl ProfileReader {
                 local_id: id.to_string(),
                 owner: text(&r, "owner"),
                 announcement: announcement.and_then(|v| v.1),
+                in_chat_room: num(&r, "__in_chat_room"),
                 raw_fields: r,
             });
         }

@@ -20,7 +20,11 @@ import type {
   NativeGroup,
 } from "@agent-wechat/shared";
 import { t } from "./i18n.ts";
-import { allVisibleSelected, toggleVisibleTargets } from "./broadcast-targets.ts";
+import {
+  allVisibleSelected,
+  selectableGroups,
+  toggleVisibleTargets,
+} from "./broadcast-targets.ts";
 
 const WEEKDAY_LABELS: { value: string; label: string }[] = [
   { value: "1", label: "一" },
@@ -341,8 +345,14 @@ function TaskDialog({
         }
         const page = await client.groups(account, { limit: 200 }, controller.signal);
         if (!cancelled) {
-          // A tombstone marks a group the account can no longer address.
-          setGroups(page.items.filter((item): item is NativeGroup => !isNativeTombstone(item)));
+          // A tombstone marks a group the account can no longer address, and a
+          // group whose profile row says the account left is not a candidate at
+          // all: offering it would only queue a send that must be refused.
+          setGroups(
+            selectableGroups(
+              page.items.filter((item): item is NativeGroup => !isNativeTombstone(item)),
+            ),
+          );
         }
       } catch (cause) {
         if (!cancelled) setError(`读取群列表失败：${String(cause)}`);
