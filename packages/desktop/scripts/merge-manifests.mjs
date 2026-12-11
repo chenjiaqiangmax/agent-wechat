@@ -20,6 +20,7 @@ export async function mergeManifests(output, roots, publicKey) {
   }).trim();
   const platforms = new Set([
     "macos-arm64",
+    "macos-x64",
     "windows-x64",
     "windows-arm64",
     "linux-x64",

@@ -24,5 +24,4 @@ subprocess.run(['security', 'list-keychains', '-d', 'user', '-s', sys.argv[1], *
 PYCODE
 security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
 printf 'APPLE_KEYCHAIN=%s\n' "$KEYCHAIN" >> "$GITHUB_ENV"
-printf 'APPLE_SIGNING_IDENTITY=Developer ID Application: Hao Gang Yu (248S352SRV)\n' >> "$GITHUB_ENV"
 rm -f "$P12"

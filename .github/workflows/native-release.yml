@@ -144,6 +144,9 @@ jobs:
     with:
       artifact_prefix: native-release
       simulator_checks: false
+      # desktop's macos-x64 and windows-arm64 each wait for a CLI of the same
+      # target, so portable has to build both outside pull requests.
+      windows_arm64: true
   # Starts with the CLI builds: each desktop platform compiles and tests while
   # its CLI builds, then waits for that one artifact. Signing in desktop.yml
   # starts per platform, so it can run while another platform's CLI checks

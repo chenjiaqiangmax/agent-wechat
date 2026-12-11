@@ -241,7 +241,11 @@ jobs:
           if-no-files-found: error
       - name: Build unsigned validation installers
         if: ${{ !inputs.release && github.event_name != 'pull_request' }}
-        run: pnpm --filter @agent-wechat/desktop app:bundle --target ${{ matrix.target }} --bundles ${{ runner.os == 'macOS' && 'app' || runner.os == 'Windows' && 'nsis' || 'deb' }}
+        run: |
+          case "${{ runner.os }}" in
+            Linux) bash packages/desktop/scripts/linux-packages.sh ${{ matrix.target }} ${{ matrix.platform }} artifacts/desktop-validation ;;
+            *) pnpm --filter @agent-wechat/desktop app:bundle --target ${{ matrix.target }} --bundles ${{ runner.os == 'macOS' && 'app' || 'nsis' }} ;;
+          esac
       - name: Inspect Linux package layout
         if: ${{ !inputs.release && github.event_name != 'pull_request' && runner.os == 'Linux' }}
         run: node packages/desktop/test/validate-deb.mjs packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
@@ -252,7 +256,7 @@ jobs:
           case "${{ runner.os }}" in
             macOS) ditto -c -k --keepParent packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/AgentWechat.app artifacts/desktop-validation/AgentWechat-macos-arm64-unsigned.zip ;;
             Windows) cp packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe artifacts/desktop-validation/ ;;
-            Linux) cp packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb artifacts/desktop-validation/ ;;
+            Linux) : ;; # linux-packages.sh already wrote both formats
           esac
       - uses: actions/upload-artifact@v7
         if: ${{ !inputs.release && github.event_name != 'pull_request' }}
@@ -262,12 +266,11 @@ jobs:
           if-no-files-found: error
       - name: Package Linux release
         if: inputs.release && github.ref == 'refs/heads/main' && runner.os == 'Linux'
+        # deb, then AppImage from the same executable, then the marker back to
+        # `deb` so the updater package describes a deb.
         run: |
-          pnpm --filter @agent-wechat/desktop app:bundle --target ${{ matrix.target }} --bundles deb
-          node packages/desktop/test/validate-deb.mjs packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
           VERSION=$(node -p "require('./packages/cli/package.json').version")
-          mkdir -p artifacts/desktop-release
-          cp packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb "artifacts/desktop-release/AgentWechat-v$VERSION-${{ matrix.platform }}.deb"
+          bash packages/desktop/scripts/linux-packages.sh ${{ matrix.target }} ${{ matrix.platform }} artifacts/desktop-release "AgentWechat-v$VERSION-${{ matrix.platform }}"
           node packages/desktop/scripts/sign-updates.mjs artifacts/desktop-release ${{ matrix.platform }}
           node packages/desktop/scripts/manifest.mjs artifacts/desktop-release ${{ matrix.platform }}
         env:
@@ -279,6 +282,22 @@ jobs:
           name: desktop-release-${{ matrix.platform }}
           path: artifacts/desktop-release/
           if-no-files-found: error
+
+  build-macos-x64:
+    name: build
+    # The only x86_64 macOS image Actions offers; retired in August 2027. The
+    # steps come from the anchors the arm64 job above declares.
+    if: inputs.release || github.event_name == 'workflow_dispatch'
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, platform: macos-x64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: *build-timeout
+    permissions: *build-permissions
+    env: *build-env
+    defaults: *build-defaults
+    steps: *build-steps
 
   build-windows-x64:
     name: build
@@ -443,7 +462,8 @@ jobs:
     if: *trusted-release
     strategy:
       matrix:
-        arch: [x64]
+        include:
+          - { arch: x64 }
     runs-on: ubuntu-24.04
     steps: &finish-windows-steps
       - uses: actions/checkout@v7
@@ -475,16 +495,25 @@ jobs:
     if: *trusted-release
     strategy:
       matrix:
-        arch: [arm64]
+        include:
+          - { arch: arm64 }
     runs-on: ubuntu-24.04
     steps: *finish-windows-steps
 
-  sign-macos:
+  # One job per architecture, for the same reason the builds are: a job can only
+  # depend on a whole matrix, so each architecture is signed as soon as its own
+  # build finishes. A Developer ID certificate belongs to one architecture, so
+  # each job installs its own.
+  sign-macos-arm64:
     needs: build-macos-arm64
     if: *trusted-release
-    runs-on: macos-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
-    steps:
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-latest, target: aarch64-apple-darwin, platform: macos-arm64 }
+    steps: &sign-macos-steps
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
@@ -498,24 +527,26 @@ jobs:
       - run: pnpm --filter @agent-wechat/client-ui build
       - uses: actions/download-artifact@v8
         with:
-          name: desktop-input-macos-arm64
+          name: desktop-input-${{ matrix.platform }}
           path: .
-      - name: Import Developer ID certificate into a temporary keychain
+      - name: Import this architecture's Developer ID certificate
         run: bash packages/desktop/scripts/macos-keychain.sh
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ matrix.platform == 'macos-x64' && secrets.APPLE_CERTIFICATE_X64 || secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ matrix.platform == 'macos-x64' && secrets.APPLE_CERTIFICATE_PASSWORD_X64 || secrets.APPLE_CERTIFICATE_PASSWORD }}
       - name: Package and sign nested executables and app
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ matrix.platform == 'macos-x64' && secrets.APPLE_SIGNING_IDENTITY_X64 || secrets.APPLE_SIGNING_IDENTITY }}
         run: |
-          chmod +x packages/desktop/src-tauri/target/aarch64-apple-darwin/release/agent-wechat packages/desktop/src-tauri/binaries/*
-          pnpm --filter @agent-wechat/desktop app:bundle --target aarch64-apple-darwin --bundles app
+          chmod +x packages/desktop/src-tauri/target/${{ matrix.target }}/release/agent-wechat packages/desktop/src-tauri/binaries/*
+          pnpm --filter @agent-wechat/desktop app:bundle --target ${{ matrix.target }} --bundles app
       - name: Notarize, staple and assess final app and DMG
         run: |
           VERSION=$(node -p "require('./packages/cli/package.json').version")
-          bash packages/desktop/scripts/macos-notarize.sh packages/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/AgentWechat.app artifacts/desktop-release "$VERSION"
-          tar -czf "artifacts/desktop-release/AgentWechat-v$VERSION-macos-arm64.app.tar.gz" -C packages/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos AgentWechat.app
-          node packages/desktop/scripts/sign-updates.mjs artifacts/desktop-release macos-arm64
-          node packages/desktop/scripts/manifest.mjs artifacts/desktop-release macos-arm64
+          bash packages/desktop/scripts/macos-notarize.sh packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/AgentWechat.app artifacts/desktop-release "$VERSION" ${{ matrix.platform }}
+          tar -czf "artifacts/desktop-release/AgentWechat-v$VERSION-${{ matrix.platform }}.app.tar.gz" -C packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos AgentWechat.app
+          node packages/desktop/scripts/sign-updates.mjs artifacts/desktop-release ${{ matrix.platform }}
+          node packages/desktop/scripts/manifest.mjs artifacts/desktop-release ${{ matrix.platform }}
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -527,6 +558,17 @@ jobs:
         run: bash packages/desktop/scripts/macos-cleanup.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: desktop-release-macos-arm64
+          name: desktop-release-${{ matrix.platform }}
           path: artifacts/desktop-release/
           if-no-files-found: error
+
+  sign-macos-x64:
+    needs: build-macos-x64
+    if: *trusted-release
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, platform: macos-x64 }
+    steps: *sign-macos-steps

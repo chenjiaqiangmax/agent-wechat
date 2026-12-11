@@ -3,6 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 export const updaterFiles = {
   "macos-arm64": ["darwin-aarch64-app", "macos-arm64.app.tar.gz"],
+  "macos-x64": ["darwin-x86_64-app", "macos-x64.app.tar.gz"],
   "windows-x64": ["windows-x86_64-nsis", "windows-x64-setup.exe"],
   "windows-arm64": ["windows-aarch64-nsis", "windows-arm64-setup.exe"],
   "linux-x64": ["linux-x86_64-deb", "linux-x64.deb"],

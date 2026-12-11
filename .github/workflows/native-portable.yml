@@ -9,7 +9,9 @@ on:
         type: boolean
         default: true
       windows_arm64:
-        description: Add Windows ARM64 outside pull requests
+        description: >-
+          Add the extra architectures outside pull requests: Windows ARM64 and
+          macOS Intel.
         type: boolean
         default: true
       simulator_checks:
@@ -26,7 +28,7 @@ on:
         type: boolean
         default: true
       windows_arm64:
-        description: Add Windows ARM64
+        description: Add Windows ARM64 and macOS Intel
         type: boolean
         default: true
       simulator_checks:
@@ -44,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON((github.event_name == 'pull_request' || !inputs.windows_arm64) && '[{"runner":"macos-latest","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]' || '[{"runner":"macos-latest","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]') }}
+        include: ${{ fromJSON((github.event_name == 'pull_request' || !inputs.windows_arm64) && '[{"runner":"macos-latest","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]' || '[{"runner":"macos-latest","target":"aarch64-apple-darwin"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -87,9 +89,10 @@ jobs:
   build:
     strategy:
       fail-fast: false
-      # PRs cover macOS ARM64 and Windows x64; releases/manual runs add Windows ARM64.
+      # PRs cover macOS ARM64 and Windows x64; releases/manual runs add Windows ARM64
+      # and macOS Intel, which supplies the CLI that desktop's macos-x64 waits for.
       matrix:
-        include: ${{ fromJSON((github.event_name == 'pull_request' || !inputs.windows_arm64) && '[{"runner":"macos-latest","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]' || '[{"runner":"macos-latest","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]') }}
+        include: ${{ fromJSON((github.event_name == 'pull_request' || !inputs.windows_arm64) && '[{"runner":"macos-latest","target":"aarch64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]' || '[{"runner":"macos-latest","target":"aarch64-apple-darwin"},{"runner":"macos-15-intel","target":"x86_64-apple-darwin"},{"runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
