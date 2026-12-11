@@ -21,7 +21,7 @@ mkdir -p "$OUT"
 pnpm --filter @agent-wechat/desktop app:bundle --target "$TARGET" --bundles deb
 node packages/desktop/test/validate-deb.mjs "$BUNDLE"/deb/*.deb
 
-node packages/desktop/scripts/bundle-type.mjs "$EXE" appimage
+node packages/desktop/scripts/bundle-type.mjs "$EXE" app
 pnpm --filter @agent-wechat/desktop app:bundle --target "$TARGET" --bundles appimage
 node packages/desktop/scripts/bundle-type.mjs "$EXE" deb
 

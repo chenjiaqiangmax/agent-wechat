@@ -128,13 +128,26 @@ test("installer identity is set once before signing and preserves all other byte
   const bytes = Buffer.from("before__TAURI_BUNDLE_TYPE_VAR_UNKafter");
   const patched = bundleType(bytes, "deb");
   assert.equal(patched.toString(), "before__TAURI_BUNDLE_TYPE_VAR_DEBafter");
-  assert.throws(
-    () => bundleType(patched, "deb"),
-    /unsigned Tauri bundle marker/
-  );
+  assert.equal(patched.length, bytes.length);
+  // Linux ships a deb and an AppImage from one executable, so a known marker
+  // is a legal source and re-applying the same marker changes nothing.
+  assert.equal(bundleType(patched, "deb").toString(), patched.toString());
+  const app = bundleType(patched, "app");
+  assert.equal(app.toString(), "before__TAURI_BUNDLE_TYPE_VAR_APPafter");
+  assert.equal(bundleType(app, "deb").toString(), patched.toString());
   assert.throws(
     () => bundleType(Buffer.concat([bytes, bytes]), "nsis"),
-    /unsigned Tauri bundle marker/
+    /Expected exactly one Tauri bundle marker/
+  );
+  assert.throws(
+    () => bundleType(Buffer.from("no marker here"), "deb"),
+    /Expected exactly one Tauri bundle marker/
+  );
+  // The bundler's own name for an AppImage is `appimage`; the marker it writes
+  // is `app`. Passing the bundler name must fail loudly, not silently no-op.
+  assert.throws(
+    () => bundleType(bytes, "appimage"),
+    /Unsupported desktop bundle type/
   );
 });
 
