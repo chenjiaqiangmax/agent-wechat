@@ -33,4 +33,4 @@ else
   cp "$BUNDLE"/appimage/*.AppImage "$OUT/"
 fi
 
-printf '%s\n' "$PLATFORM: deb and AppImage built from one executable" >>"$GITHUB_STEP_SUMMARY"
+printf '%s\n' "$PLATFORM: deb and AppImage built from one executable" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
