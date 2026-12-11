@@ -254,7 +254,7 @@ jobs:
         run: |
           mkdir -p artifacts/desktop-validation
           case "${{ runner.os }}" in
-            macOS) ditto -c -k --keepParent packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/AgentWechat.app artifacts/desktop-validation/AgentWechat-macos-arm64-unsigned.zip ;;
+            macOS) ditto -c -k --keepParent packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/AgentWechat.app artifacts/desktop-validation/AgentWechat-${{ matrix.platform }}-unsigned.zip ;;
             Windows) cp packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe artifacts/desktop-validation/ ;;
             Linux) : ;; # linux-packages.sh already wrote both formats
           esac
