@@ -1378,16 +1378,16 @@
         "type": "object"
       },
       "ImageSendQuality": {
-        "description": "Which image copies are offered: standard and thumbnail previews, optionally with a\nfull-resolution original.",
+        "description": "Which image copies are offered: a full-resolution original by default, or only the\ncompressed standard and thumbnail previews.",
         "oneOf": [
           {
-            "const": "standard",
-            "description": "Offer a compressed standard copy and thumbnail without an original.",
+            "const": "original",
+            "description": "Send a JPEG source unchanged as the original copy, or convert another format to JPEG at\nits full resolution. This is what an omitted quality means, so every caller that does not\nask for a smaller copy sends the picture as it is.",
             "type": "string"
           },
           {
-            "const": "original",
-            "description": "Send a JPEG source unchanged as the original copy, or convert another format to JPEG at\nits full resolution.",
+            "const": "standard",
+            "description": "Offer a compressed standard copy and thumbnail without an original.",
             "type": "string"
           }
         ]
@@ -1968,7 +1968,7 @@
                 "type": "null"
               }
             ],
-            "description": "`original` includes a full-resolution original; `standard`, the default, offers only\ncompressed standard and thumbnail copies. Only valid for image sends."
+            "description": "`standard` offers only compressed standard and thumbnail copies; omitted means\n`original`, a full-resolution copy. Only valid for image sends."
           },
           "kind": {
             "$ref": "#/components/schemas/MediaKind",
@@ -7999,6 +7999,50 @@
           }
         ],
         "summary": "Replace the CowAgent channel of an account. An omitted apiKey keeps the stored key and an empty one clears it; the key is sealed before it is stored.",
+        "tags": [
+          "cowagent"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/cowagent/discover": {
+      "post": {
+        "operationId": "discoverCowagent",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Find the CowAgent backend running on this machine and report the addresses that proved they are CowAgent. Read-only: no policy is written, CowAgent's files are untouched, and no key is returned.",
         "tags": [
           "cowagent"
         ]

@@ -2,6 +2,7 @@
 mod account_network;
 mod async_bridge;
 pub mod broadcast_worker;
+pub mod cowagent_discovery;
 mod business_contacts;
 pub mod call_types;
 

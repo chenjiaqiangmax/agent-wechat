@@ -80,19 +80,20 @@ pub enum VideoSendQuality {
     /// Also include the unchanged source video.
     Original,
 }
-/// Which image copies are offered: standard and thumbnail previews, optionally with a
-/// full-resolution original.
+/// Which image copies are offered: a full-resolution original by default, or only the
+/// compressed standard and thumbnail previews.
 #[derive(
     Clone, Copy, Debug, Default, Serialize, Deserialize, TS, schemars::JsonSchema, PartialEq, Eq,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ImageSendQuality {
-    /// Offer a compressed standard copy and thumbnail without an original.
-    #[default]
-    Standard,
     /// Send a JPEG source unchanged as the original copy, or convert another format to JPEG at
-    /// its full resolution.
+    /// its full resolution. This is what an omitted quality means, so every caller that does not
+    /// ask for a smaller copy sends the picture as it is.
+    #[default]
     Original,
+    /// Offer a compressed standard copy and thumbnail without an original.
+    Standard,
 }
 /// Request to send an uploaded file, image, video or voice note. Upload the bytes first, then send
 /// with the returned source ID.
@@ -121,8 +122,8 @@ pub struct MediaSendRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub video_quality: Option<VideoSendQuality>,
-    /// `original` includes a full-resolution original; `standard`, the default, offers only
-    /// compressed standard and thumbnail copies. Only valid for image sends.
+    /// `standard` offers only compressed standard and thumbnail copies; omitted means
+    /// `original`, a full-resolution copy. Only valid for image sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub image_quality: Option<ImageSendQuality>,

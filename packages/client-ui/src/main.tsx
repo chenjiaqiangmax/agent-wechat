@@ -2119,7 +2119,8 @@ function Chats({
                       )}
                       <AttachmentTray draft={attachments}
                         remove={id => { connection.attachmentDrafts.remove(state.account!, state.selected!, id); focusMessage(); }}
-                        quality={original => connection.attachmentDrafts.quality(state.account!, state.selected!, original ? "original" : "normal")} />
+                        imageQuality={quality => connection.attachmentDrafts.imageQuality(state.account!, state.selected!, quality)}
+                        videoQuality={quality => connection.attachmentDrafts.videoQuality(state.account!, state.selected!, quality)} />
                       {attachmentSendError?.target === draftKey && <p className="attachment-error" role="alert">{attachmentSendError.message}</p>}
                       {attachments.files.length > 0 && reply && !draft.trim() && <p className="field-help">{t("main.writeTextQuotedReplyFiles")}</p>}
                       {inlineEditor && state.account && state.selected ? <MentionEditor

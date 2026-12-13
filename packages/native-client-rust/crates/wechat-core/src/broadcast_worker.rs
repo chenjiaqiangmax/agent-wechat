@@ -7,6 +7,9 @@
 //! Targets are sent one at a time with a randomized pause between them. A
 //! failure is recorded against its own target and never stops the remaining
 //! targets, and nothing is retried automatically.
+use crate::media::{
+    is_media_queue_full, wait_for_media_queue_room, wait_for_media_queue_room_async,
+};
 use crate::media_types::{MediaKind, MediaSendRequest};
 use crate::Core;
 use anyhow::{ensure, Result};
@@ -22,18 +25,10 @@ const BROADCAST_TICK: Duration = Duration::from_secs(30);
 /// look like a machine firing on a fixed beat.
 const BROADCAST_GAP_MS: std::ops::Range<u64> = 5_000..15_000;
 
-/// Queue depth the broadcast will not exceed: it waits while this many media
-/// jobs are already queued or running. The store refuses a new job at 100, and
-/// a scheduled run keeps the queue around a tenth of that, so waiting here
-/// leaves room for chat media the user is sending in the same minutes.
-const BROADCAST_MEDIA_QUEUE_ROOM: usize = 60;
 /// How long one target may wait for the queue to drain before the attempt is
 /// recorded as failed. Long enough for the slower tail seen in practice
 /// (a few minutes per image) without holding a run open indefinitely.
 const BROADCAST_MEDIA_BACKOFF_LIMIT: Duration = Duration::from_secs(900);
-/// First wait after `media_queue_full`, doubling per attempt up to the cap.
-const BROADCAST_MEDIA_BACKOFF_START: Duration = Duration::from_secs(2);
-const BROADCAST_MEDIA_BACKOFF_CEILING: Duration = Duration::from_secs(20);
 
 /// The pause between two targets: a range taken from the clock rather than a
 /// random crate, because the point is that two runs do not share a fixed beat,
@@ -45,43 +40,6 @@ pub fn broadcast_gap() -> Duration {
         .map(|value| value.subsec_nanos() as u64)
         .unwrap_or(0);
     Duration::from_millis(BROADCAST_GAP_MS.start + nanos % span.max(1))
-}
-
-/// Whether a send failure is the media queue refusing the job rather than a
-/// problem with this target. Only that code is retried; every other failure is
-/// the target's own and is recorded once.
-fn is_media_queue_full(error: &anyhow::Error) -> bool {
-    error.to_string() == "media_queue_full"
-}
-
-/// Wait until the media queue has room for another job.
-///
-/// Returns `false` when the deadline passed with the queue still full, so the
-/// caller records the target instead of dropping it. A queue that cannot drain
-/// (a media worker that died) ends the same way.
-fn wait_for_queue_room(core: &Arc<Core>, account: &str, deadline: std::time::Instant) -> bool {
-    let mut wait = BROADCAST_MEDIA_BACKOFF_START;
-    loop {
-        let pending = core.store.pending_media_job_count(account).unwrap_or(0);
-        if pending < BROADCAST_MEDIA_QUEUE_ROOM || std::time::Instant::now() >= deadline {
-            return pending < BROADCAST_MEDIA_QUEUE_ROOM;
-        }
-        std::thread::sleep(wait.min(BROADCAST_MEDIA_BACKOFF_CEILING));
-        wait = (wait * 2).min(BROADCAST_MEDIA_BACKOFF_CEILING);
-    }
-}
-
-/// The same wait for the async route, which must not block a runtime thread.
-async fn wait_for_queue_room_async(core: &Arc<Core>, account: &str, deadline: std::time::Instant) -> bool {
-    let mut wait = BROADCAST_MEDIA_BACKOFF_START;
-    loop {
-        let pending = core.store.pending_media_job_count(account).unwrap_or(0);
-        if pending < BROADCAST_MEDIA_QUEUE_ROOM || std::time::Instant::now() >= deadline {
-            return pending < BROADCAST_MEDIA_QUEUE_ROOM;
-        }
-        tokio::time::sleep(wait.min(BROADCAST_MEDIA_BACKOFF_CEILING)).await;
-        wait = (wait * 2).min(BROADCAST_MEDIA_BACKOFF_CEILING);
-    }
 }
 
 impl Core {
@@ -221,7 +179,7 @@ impl Core {
         loop {
             match self.send_media(account, key, request.clone()) {
                 Err(error) if is_media_queue_full(&error) => {
-                    if !wait_for_queue_room(self, account, deadline) {
+                    if !wait_for_media_queue_room(self, account, deadline) {
                         return Err(error);
                     }
                 }
@@ -245,7 +203,7 @@ impl Core {
         loop {
             match self.send_media(account, key, request.clone()) {
                 Err(error) if is_media_queue_full(&error) => {
-                    if !wait_for_queue_room_async(self, account, deadline).await {
+                    if !wait_for_media_queue_room_async(self, account, deadline).await {
                         return Err(error);
                     }
                 }
@@ -403,6 +361,7 @@ fn error_code(error: &anyhow::Error) -> String {
 #[cfg(test)]
 mod membership_tests {
     use super::*;
+    use crate::media::{MEDIA_BACKOFF_CEILING, MEDIA_BACKOFF_START, MEDIA_QUEUE_ROOM};
     use wechat_profile::{RawFields, SqlValue};
 
     fn fields(value: Option<SqlValue>) -> RawFields {
@@ -438,10 +397,10 @@ mod membership_tests {
     fn the_backoff_budget_is_bounded() {
         assert!(BROADCAST_MEDIA_BACKOFF_LIMIT >= Duration::from_secs(60));
         assert!(
-            BROADCAST_MEDIA_QUEUE_ROOM < 100,
+            MEDIA_QUEUE_ROOM < 100,
             "the soft limit must leave room below the store's hard ceiling"
         );
-        assert!(BROADCAST_MEDIA_BACKOFF_START < BROADCAST_MEDIA_BACKOFF_CEILING);
+        assert!(MEDIA_BACKOFF_START < MEDIA_BACKOFF_CEILING);
     }
 
     /// Only the queue refusal is retried; anything else is the target's own

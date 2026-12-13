@@ -46,15 +46,16 @@
     "dropAttach": "拖放以添加附件",
     "file": "文件",
     "image": "图片",
-    "includeFullResolutionImage": "同时附上每张图片的全分辨率原图，与压缩副本一并发送。JPEG 文件将原样发送，其中包含的任何相机或位置信息也会一并保留。",
-    "includeUnchangedVideoFileAlongside": "随播放副本一起附上未经压缩的原始视频文件。",
+    "includeFullResolutionImage": "发送图片自身分辨率的原始副本，不压缩、不缩放、不重新编码；JPEG 文件原样发送。",
+    "includeUnchangedVideoFileAlongside": "同时发送未经处理的原始视频文件。",
     "originalMediaQuality": "原画质发送",
     "remove": "移除 {{name}}",
     "stagedAttachments": "待发送附件",
     "stagedImage": "待发送图片",
     "stagedVideo": "待发送视频",
     "video": "视频",
-    "videoPreviewUnavailable": "视频预览不可用。"
+    "videoPreviewUnavailable": "视频预览不可用。",
+    "sendImagesAtFullSize": "按原图发送（不压缩、不缩放）"
   },
   "calls": {
     "activeCallFallback": "通话中",
@@ -1186,6 +1187,17 @@
     "testFailed": "测试调用失败。",
     "testHint": "用本页填写的接口地址和 Key 真实发起一次请求。不会保存配置，也不会发出任何消息。",
     "testNeedsEndpoint": "请先填写接口地址。",
-    "testReplied": "日志已有新记录，切到「日志」页即可看到。"
+    "testReplied": "日志已有新记录，切到「日志」页即可看到。",
+    "discover": "自动检索",
+    "discovering": "正在查找…",
+    "discoverFailed": "检索请求失败",
+    "discoverNone": "没有找到正在运行的 CowAgent：已探测 {{scanned}} 个地址，耗时 {{ms}} ms。请确认 CowAgent 已启动，或手动填写地址。",
+    "discoverOne": "已找到 CowAgent：{{endpoint}}（来源：{{source}}）。尚未保存。",
+    "discoverMany": "找到多个 CowAgent 地址，请选一个：",
+    "discoverSource": {
+      "log": "run.log 记录的端口",
+      "default": "默认端口 9876",
+      "scan": "本机监听端口"
+    }
   }
 }
