@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   NativeContact,
   NativeCowagentCall,
+  NativeCowagentDiscovery,
   NativeCowagentTestResult,
   NativeGroup,
   NativeWeChatClient,
@@ -45,6 +46,23 @@ function draftOf(settings: CowagentSettings): Draft {
     apiKey: "",
     allowlist: [...settings.allowlist],
   };
+}
+
+/**
+ * How one search result's source is named.
+ *
+ * A literal table rather than a computed key: the translation keys are typed, so
+ * a template string would not be checked against them and a typo would ship.
+ */
+function sourceLabel(source: NativeCowagentDiscovery["found"][number]["source"]): string {
+  switch (source) {
+    case "log":
+      return t("cowagentUi.discoverSource.log");
+    case "default":
+      return t("cowagentUi.discoverSource.default");
+    case "scan":
+      return t("cowagentUi.discoverSource.scan");
+  }
 }
 
 /** One picked peer: its id, and how to show it. */
@@ -82,6 +100,13 @@ export function CowagentPage({
   const [openCall, setOpenCall] = useState<number | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<NativeCowagentTestResult | null>(null);
+  // The search's own state. `discovery` holds the last answer, `discoveryError`
+  // a request that never produced one — the two failure kinds the page shows
+  // differently, because one means "nothing is running" and the other means
+  // "the daemon could not answer".
+  const [discovering, setDiscovering] = useState(false);
+  const [discovery, setDiscovery] = useState<NativeCowagentDiscovery | null>(null);
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     abort.current?.abort();
@@ -217,6 +242,32 @@ export function CowagentPage({
     if (!id) return;
     addPeer({ id, label: id, group: id.includes("@chatroom") });
     setManual("");
+  }
+
+  // Look for the CowAgent backend on this machine.
+  //
+  // The address goes into the draft and nowhere else: a search can turn up an
+  // instance the operator did not mean to point at, so nothing is saved until
+  // they press save. One address fills the field; several are offered as a
+  // choice, because guessing between them would hide that there was a choice.
+  async function runDiscovery() {
+    if (!draft) return;
+    setDiscovering(true);
+    setDiscovery(null);
+    setDiscoveryError(null);
+    try {
+      const result = await client.discoverCowagent(account);
+      setDiscovery(result);
+      if (result.found.length === 1) {
+        update({ endpoint: result.found[0].endpoint });
+      }
+    } catch (cause) {
+      // A refused or failed search is its own outcome, not "nothing found":
+      // the operator has to know the difference to decide what to do next.
+      setDiscoveryError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setDiscovering(false);
+    }
   }
 
   // Try the configuration without keeping it. Nothing here writes: the stored
@@ -462,16 +513,61 @@ export function CowagentPage({
           <em>{t("cowagentUi.enabledHint")}</em>
         </label>
 
-        <label className="cowagent-field">
+        <div className="cowagent-field">
           <span>{t("cowagentUi.endpoint")}</span>
-          <input
-            type="text"
-            value={draft.endpoint}
-            placeholder="http://127.0.0.1:9876"
-            onChange={(event) => update({ endpoint: event.target.value })}
-          />
+          <div className="cowagent-key">
+            <input
+              type="text"
+              value={draft.endpoint}
+              placeholder="http://127.0.0.1:9876"
+              onChange={(event) => update({ endpoint: event.target.value })}
+            />
+            <button type="button" onClick={() => void runDiscovery()} disabled={discovering || saving}>
+              {discovering ? t("cowagentUi.discovering") : t("cowagentUi.discover")}
+            </button>
+          </div>
           <em>{t("cowagentUi.endpointHint")}</em>
-        </label>
+          {discoveryError != null && (
+            <em className="error">
+              {t("cowagentUi.discoverFailed")}: {discoveryError}
+            </em>
+          )}
+          {discovery != null && discovery.found.length === 0 && (
+            <em className="error">
+              {t("cowagentUi.discoverNone", {
+                scanned: String(discovery.scanned),
+                ms: String(discovery.elapsedMs),
+              })}
+            </em>
+          )}
+          {discovery != null && discovery.found.length === 1 && (
+            <em>
+              {t("cowagentUi.discoverOne", {
+                endpoint: discovery.found[0].endpoint,
+                source: sourceLabel(discovery.found[0].source),
+              })}
+            </em>
+          )}
+          {discovery != null && discovery.found.length > 1 && (
+            <div className="cowagent-missing">
+              <strong>{t("cowagentUi.discoverMany")}</strong>
+              <ul>
+                {discovery.found.map((candidate) => (
+                  <li key={candidate.endpoint}>
+                    <button
+                      type="button"
+                      onClick={() => update({ endpoint: candidate.endpoint })}
+                      disabled={candidate.endpoint === draft.endpoint}
+                    >
+                      {candidate.endpoint}
+                    </button>{" "}
+                    <span>{sourceLabel(candidate.source)}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
 
         <div className="cowagent-field">
           <span>{t("cowagentUi.apiKey")}</span>

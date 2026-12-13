@@ -36,13 +36,19 @@ type FileSource = {
   arrayBuffer(): Promise<ArrayBuffer>;
 };
 type Storage = { read(): PendingMedia[]; write(value: PendingMedia[]): void };
-/** `original` also offers an image's full-resolution copy or a video's unchanged file. */
-export type SendQuality = "normal" | "original";
-/** Image sends name a quality only for originals, so standard requests stay as before. */
-function qualityFields(kind: MediaKind, quality: SendQuality) {
-  if (kind === "video") return { videoQuality: quality };
-  if (kind === "image" && quality === "original")
-    return { imageQuality: "original" as const };
+/** Pictures go out at their own size unless someone asks for the smaller copy; videos
+ *  keep the prepared-copy default, optionally with the unchanged file alongside. */
+export type SendQualities = {
+  imageQuality: ImageSendQuality;
+  videoQuality: VideoSendQuality;
+};
+export const DEFAULT_SEND_QUALITIES: SendQualities = {
+  imageQuality: "original",
+  videoQuality: "normal",
+};
+function qualityFields(kind: MediaKind, qualities: SendQualities) {
+  if (kind === "video") return { videoQuality: qualities.videoQuality };
+  if (kind === "image") return { imageQuality: qualities.imageQuality };
   return {};
 }
 const ended = new Set([
@@ -109,7 +115,7 @@ export class MediaOutbox {
     threadId: string,
     file: FileSource,
     kind: MediaKind,
-    quality: SendQuality = "normal",
+    qualities: SendQualities = DEFAULT_SEND_QUALITIES,
   ): Promise<void> {
     if (this.controller.signal.aborted) return;
     if (!threadId || !["file", "image", "video", "voice"].includes(kind))
@@ -124,7 +130,7 @@ export class MediaOutbox {
         name: file.name,
         kind,
         size: file.size,
-        ...qualityFields(kind, quality),
+        ...qualityFields(kind, qualities),
         stage: "uploading",
       },
     ];
@@ -153,7 +159,7 @@ export class MediaOutbox {
           thumbnailSourceId: null,
           playSeconds: null,
           durationMs: null,
-          ...qualityFields(kind, quality),
+          ...qualityFields(kind, qualities),
         },
         key,
       );

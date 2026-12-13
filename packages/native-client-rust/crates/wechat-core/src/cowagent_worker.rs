@@ -11,14 +11,13 @@
 //! from that account's registry row on every pass, so a change on the page
 //! applies to the next message without restarting the daemon.
 use crate::Core;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use wechat_store::{
-    CowagentCallInput, CowagentCallSource, CowagentCallStatus, CowagentSettings,
-};
+use wechat_store::{CowagentCallInput, CowagentCallSource, CowagentCallStatus, CowagentSettings};
 
 /// How often a quiet account checks for newly committed messages.
 ///
@@ -40,23 +39,28 @@ const COWAGENT_READ_RETRY: Duration = Duration::from_secs(30);
 /// Gap between two attempts at that read.
 const COWAGENT_READ_RETRY_GAP: Duration = Duration::from_millis(250);
 
-/// Whether a read failed because the profile was rewritten underneath it.
+/// Whether a read failed for a reason another attempt may clear.
 ///
-/// Only that one cause is worth another attempt: a missing key, an unsupported
-/// schema or a malformed id would fail identically however many times it is
-/// tried, and retrying those would only delay the report.
-fn is_profile_race(error: &anyhow::Error) -> bool {
+/// Two causes qualify: the profile was rewritten underneath the copy
+/// (`SourceChanged`), and the copy could not be taken at all (`Io`) — a
+/// snapshot taken while WeChat still holds the file, or while the connection is
+/// being re-established. Both pass on their own; retrying them is what keeps a
+/// message that arrived during one from being lost for good. A missing key, an
+/// unsupported schema or a malformed id would fail identically however many
+/// times it is tried, and retrying those would only delay the report.
+fn is_profile_transient(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<wechat_profile::ProfileError>(),
-        Some(wechat_profile::ProfileError::SourceChanged)
+        Some(wechat_profile::ProfileError::SourceChanged | wechat_profile::ProfileError::Io(_))
     )
 }
 
 /// Run `read`, retrying only while it fails for a momentary reason.
 ///
 /// The wait is blocking because the callers are synchronous; the budget bounds
-/// how long one message may hold the worker, and any error that is not a race
-/// is returned on the first attempt instead of being retried pointlessly.
+/// how long one message may hold the worker, and any failure that is not
+/// momentary is returned on the first attempt instead of being retried
+/// pointlessly.
 fn with_profile_retry<T>(
     budget: Duration,
     gap: Duration,
@@ -66,7 +70,7 @@ fn with_profile_retry<T>(
     loop {
         match read() {
             Ok(value) => return Ok(value),
-            Err(error) if is_profile_race(&error) && started.elapsed() < budget => {
+            Err(error) if is_profile_transient(&error) && started.elapsed() < budget => {
                 std::thread::sleep(gap);
             }
             Err(error) => return Err(error),
@@ -83,6 +87,23 @@ const CONSUMER: &str = "cowagent";
 const KEY_PURPOSE: &str = "cowagent-api-key:";
 /// Messages read from the event log per pass.
 const BATCH: usize = 100;
+/// Largest inbound image, in bytes, this worker will inline into a prompt.
+///
+/// Base64 makes the wire copy a third larger again, and a service that refuses
+/// an oversized body answers with an error rather than a shorter reply, so the
+/// limit is on the bytes this side can afford to send.
+const MAX_PROMPT_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Largest picture this worker will send back, in bytes.
+const MAX_REPLY_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// How long one picture may wait for room in the media queue. A chat answer is
+/// read while the person is still looking at the screen, so a queue that needs
+/// longer than this is reported instead of held.
+const COWAGENT_MEDIA_BACKOFF_LIMIT: Duration = Duration::from_secs(60);
+/// How long one send job may take to reach `accepted`.
+const COWAGENT_MEDIA_WAIT: Duration = Duration::from_secs(120);
+/// Pause between two looks at a running job. The job itself polls its own
+/// transfer; this only decides how quickly an answer notices it finished.
+const COWAGENT_MEDIA_POLL: Duration = Duration::from_millis(300);
 
 impl Core {
     pub(crate) fn start_cowagent_worker(self: &Arc<Self>, account: &str) {
@@ -139,7 +160,8 @@ impl Core {
             for event in events {
                 let at: i64 = event.cursor.parse().unwrap_or(cursor);
                 if event.kind == "message.committed" && settings.is_usable() {
-                    if let Err(error) = self.cowagent_answer(account, &settings, &event.data).await {
+                    if let Err(error) = self.cowagent_answer(account, &settings, &event.data).await
+                    {
                         let _ = self.store.append_event(
                             account,
                             "cowagent.error",
@@ -155,7 +177,13 @@ impl Core {
                 cursor = cursor.max(at);
             }
             self.store.acknowledge(account, CONSUMER, cursor)?;
-            if cursor >= self.store.event_boundary(account)?.parse().unwrap_or(cursor) {
+            if cursor
+                >= self
+                    .store
+                    .event_boundary(account)?
+                    .parse()
+                    .unwrap_or(cursor)
+            {
                 return Ok(());
             }
         }
@@ -216,16 +244,54 @@ impl Core {
             )?;
             return Ok(());
         }
-        let Some(text) = incoming.text else {
-            // A sticker, an image, a voice note or a system notice has no text to
-            // send. An empty prompt would only produce noise.
+        if incoming.text.is_none() && !incoming.image {
+            // A sticker, a voice note or a system notice carries nothing a model
+            // can answer. Recorded rather than dropped silently, so an operator
+            // can tell "not a prompt" from "the worker never saw it".
+            let _ = self.store.append_event(
+                account,
+                "cowagent.skipped",
+                &json!({"messageId":message_id,"threadId":thread,"reason":"not_a_prompt"}),
+            );
             return Ok(());
+        }
+        // An image is read off disk before the call: answering an image the model
+        // cannot see would only produce an invented description.
+        let mut images = Vec::new();
+        if incoming.image {
+            match self.cowagent_prompt_image(account, message_id).await {
+                Ok(Some(url)) => images.push(url),
+                // The media pipeline downloads images after the message commits,
+                // so a picture sent a moment ago is often still pending here.
+                Ok(None) => {
+                    let _ = self.store.append_event(
+                        account,
+                        "cowagent.skipped",
+                        &json!({"messageId":message_id,"threadId":thread,"reason":"image_not_available"}),
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    let _ = self.store.append_event(
+                        account,
+                        "cowagent.skipped",
+                        &json!({"messageId":message_id,"threadId":thread,"reason":cowagent_reason(&error)}),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        let prompt = CowagentPrompt {
+            text: incoming.text.clone().unwrap_or_else(|| "[图片]".to_owned()),
+            images,
         };
         let key = self.cowagent_key(account)?;
         // Timed here rather than inside the request so the log covers the whole
         // turn — opening the key included — which is what an operator waits on.
         let started = std::time::Instant::now();
-        let outcome = self.cowagent_complete(&settings.endpoint, &key, &text).await;
+        let outcome = self
+            .cowagent_complete(&settings.endpoint, &key, &prompt)
+            .await;
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let failure = outcome.as_ref().err().map(|error| error.to_string());
         // The log is evidence about the call, never a gate on the answer: a
@@ -237,8 +303,11 @@ impl Core {
             thread_id: Some(thread),
             message_id: Some(message_id),
             endpoint: &settings.endpoint,
-            request_text: &text,
-            response_text: outcome.as_deref().ok(),
+            request_text: &prompt.text,
+            response_text: outcome
+                .as_ref()
+                .ok()
+                .and_then(|reply| reply.text.as_deref()),
             status: if outcome.is_ok() {
                 CowagentCallStatus::Ok
             } else {
@@ -254,14 +323,6 @@ impl Core {
             );
         }
         let reply = outcome?;
-        if reply.trim().is_empty() {
-            let _ = self.store.append_event(
-                account,
-                "cowagent.skipped",
-                &json!({"messageId":message_id,"threadId":thread,"reason":"empty_reply"}),
-            );
-            return Ok(());
-        }
         // The idempotency key is the message being answered, so a replayed event
         // cannot post the same answer twice.
         let send_key = format!("cowagent:{message_id}");
@@ -280,24 +341,74 @@ impl Core {
         } else {
             None
         };
-        match mentioned.as_deref() {
-            Some(sender) => {
-                self.send_mentioned_text(
+        let mut text_sent = false;
+        if let Some(text) = reply.text.as_deref() {
+            match mentioned.as_deref() {
+                Some(sender) => {
+                    self.send_mentioned_text(
+                        account,
+                        &send_key,
+                        thread,
+                        text,
+                        crate::TextMentions {
+                            user_ids: vec![sender.to_owned()],
+                            all: false,
+                            positions: Vec::new(),
+                        },
+                    )
+                    .await?;
+                }
+                None => {
+                    self.send_text(account, &send_key, thread, text).await?;
+                }
+            }
+            text_sent = true;
+        }
+        // Pictures follow the text, one job each. A picture that fails is
+        // reported on its own and never stops the text or the next picture.
+        // A room answer cannot carry an @ with a picture, so a picture-only
+        // reply in a group lands there unattributed.
+        let mut images_sent = 0usize;
+        for (index, picture) in reply.images.iter().enumerate() {
+            match self
+                .cowagent_send_image(
                     account,
-                    &send_key,
                     thread,
-                    &reply,
-                    crate::TextMentions {
-                        user_ids: vec![sender.to_owned()],
-                        all: false,
-                        positions: Vec::new(),
-                    },
+                    message_id,
+                    index,
+                    &settings.endpoint,
+                    picture,
                 )
-                .await?;
+                .await
+            {
+                Ok(()) => images_sent += 1,
+                Err(error) => {
+                    let _ = self.store.append_event(
+                        account,
+                        "cowagent.error",
+                        &json!({
+                            "stage":"image_reply",
+                            "messageId":message_id,
+                            "threadId":thread,
+                            "index":index,
+                            "reason":cowagent_reason(&error),
+                        }),
+                    );
+                }
             }
-            None => {
-                self.send_text(account, &send_key, thread, &reply).await?;
-            }
+        }
+        if !text_sent && images_sent == 0 {
+            self.store.append_event(
+                account,
+                "cowagent.skipped",
+                &json!({
+                    "messageId":message_id,
+                    "threadId":thread,
+                    "reason":"image_reply_failed",
+                    "imageCount":reply.images.len(),
+                }),
+            )?;
+            return Ok(());
         }
         self.store.append_event(
             account,
@@ -306,7 +417,9 @@ impl Core {
                 "messageId":message_id,
                 "threadId":thread,
                 "endpoint":settings.endpoint,
-                "replyChars":reply.chars().count(),
+                "replyChars":reply.text.as_ref().map(|text| text.chars().count()).unwrap_or(0),
+                "imageCount":reply.images.len(),
+                "imagesSent":images_sent,
                 "mentioned":mentioned.is_some(),
             }),
         )?;
@@ -367,10 +480,259 @@ impl Core {
         };
         Ok(CowagentIncoming {
             text,
+            image: stored.message_type == 3,
             sender,
             mentioned,
             mentions_known,
         })
+    }
+
+    /// Send one picture from a completion to the conversation it answers.
+    ///
+    /// The bytes are staged as an upload, then sent as a media job; both steps
+    /// are needed because WeChat takes a picture from an uploaded source, not
+    /// from the caller's memory.
+    async fn cowagent_send_image(
+        self: &Arc<Self>,
+        account: &str,
+        thread: &str,
+        message_id: &str,
+        index: usize,
+        endpoint: &str,
+        picture: &CowagentPicture,
+    ) -> Result<()> {
+        let (bytes, mime) = self.cowagent_fetch_reply_image(endpoint, picture).await?;
+        let name = format!("cowagent-{index}.{}", image_extension(&mime));
+        let core = self.clone();
+        let account_owned = account.to_owned();
+        // Staging writes the bytes to disk, so it stays off the runtime thread.
+        let source = tokio::task::spawn_blocking(move || {
+            core.upload_source(&account_owned, &name, &mime, &bytes)
+        })
+        .await
+        .context("cowagent_image_upload_stopped")??;
+        // The text already owns `cowagent:{message_id}`; a picture needs its own
+        // key or the two sends collide on the same idempotency row.
+        let key = format!("cowagent:{message_id}:image:{index}");
+        let request = crate::MediaSendRequest {
+            thread_id: thread.to_owned(),
+            kind: crate::MediaKind::Image,
+            source_id: source.id,
+            standard_source_id: None,
+            thumbnail_source_id: None,
+            play_seconds: None,
+            duration_ms: None,
+            video_quality: None,
+            image_quality: None,
+        };
+        let job = self.cowagent_queue_media(account, &key, request).await?;
+        self.cowagent_await_media(account, &job.id).await
+    }
+
+    /// Queue one media send, waiting out a full media queue.
+    ///
+    /// The queue is shared with the person's own chat and with broadcasts, so a
+    /// picture is not worth failing on the first refusal; the same bounded back
+    /// off the broadcast path uses applies here.
+    async fn cowagent_queue_media(
+        self: &Arc<Self>,
+        account: &str,
+        key: &str,
+        request: crate::MediaSendRequest,
+    ) -> Result<crate::MediaJob> {
+        let deadline = std::time::Instant::now() + COWAGENT_MEDIA_BACKOFF_LIMIT;
+        loop {
+            let core = self.clone();
+            let account_owned = account.to_owned();
+            let key_owned = key.to_owned();
+            let attempt = request.clone();
+            let sent = tokio::task::spawn_blocking(move || {
+                core.send_media(&account_owned, &key_owned, attempt)
+            })
+            .await
+            .context("cowagent_media_queue_stopped")?;
+            match sent {
+                Err(error) if crate::media::is_media_queue_full(&error) => {
+                    if !crate::media::wait_for_media_queue_room_async(self, account, deadline).await
+                    {
+                        return Err(error);
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Wait for one media job to be taken by WeChat.
+    ///
+    /// `accepted` is the only success: `needs_review` means the outcome is
+    /// unknown and must never be retried as if it had failed.
+    async fn cowagent_await_media(&self, account: &str, job_id: &str) -> Result<()> {
+        let started = std::time::Instant::now();
+        loop {
+            let job = self.media_job(account, job_id)?;
+            match job.state.as_str() {
+                "accepted" => return Ok(()),
+                "failed" | "cancelled" | "expired" | "unsupported" | "needs_review" => {
+                    anyhow::bail!(
+                        "cowagent_media_{}:{}",
+                        job.state,
+                        job.reason.unwrap_or_default()
+                    )
+                }
+                _ => {}
+            }
+            if started.elapsed() >= COWAGENT_MEDIA_WAIT {
+                anyhow::bail!("cowagent_media_timeout");
+            }
+            tokio::time::sleep(COWAGENT_MEDIA_POLL).await;
+        }
+    }
+
+    /// The bytes one answer's picture is made of.
+    ///
+    /// A service can answer with an inline data URL, with a link to its own copy,
+    /// or by handing its channel a file from its workspace. Anything else is
+    /// refused rather than guessed at.
+    async fn cowagent_fetch_reply_image(
+        &self,
+        endpoint: &str,
+        picture: &CowagentPicture,
+    ) -> Result<(Vec<u8>, String)> {
+        let path = match picture {
+            CowagentPicture::Url(url) => return self.cowagent_fetch_url(url).await,
+            CowagentPicture::File(path) => path,
+        };
+        // The path is CowAgent's own, so it is fetched through CowAgent's file
+        // route: that route resolves it on the machine that holds the file and
+        // already refuses anything outside the service's home.
+        let url = format!("{endpoint}/api/file?path={}", encode_query_value(path));
+        let (bytes, mime) = self.cowagent_fetch_url(&url).await?;
+        // The declared type comes from a header over a path the model chose, so
+        // the bytes decide: a file that is not an image is refused here instead
+        // of being staged as one.
+        let sniffed = image_magic(&bytes).context("cowagent_image_unsupported_type")?;
+        ensure!(
+            sniffed == mime
+                || (mime == "application/octet-stream" && sniffed.starts_with("image/")),
+            "cowagent_image_unsupported_type"
+        );
+        Ok((bytes, sniffed.to_owned()))
+    }
+
+    /// The bytes of a data URL or an http(s) link.
+    async fn cowagent_fetch_url(&self, url: &str) -> Result<(Vec<u8>, String)> {
+        if let Some(rest) = url.strip_prefix("data:") {
+            let (meta, payload) = rest
+                .split_once(',')
+                .context("cowagent_image_invalid_data_url")?;
+            let mime = meta
+                .strip_suffix(";base64")
+                .context("cowagent_image_unsupported_data_url")?;
+            let mime = if mime.is_empty() { "image/png" } else { mime };
+            let bytes = STANDARD
+                .decode(payload)
+                .context("cowagent_image_invalid_base64")?;
+            ensure!(!bytes.is_empty(), "cowagent_image_invalid_base64");
+            ensure!(
+                bytes.len() <= MAX_REPLY_IMAGE_BYTES,
+                "cowagent_image_too_large"
+            );
+            ensure!(
+                mime.starts_with("image/"),
+                "cowagent_image_unsupported_type"
+            );
+            return Ok((bytes, mime.to_owned()));
+        }
+        if url.starts_with("http://") || url.starts_with("https://") {
+            let response = reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .context("cowagent_image_client_failed")?
+                .get(url)
+                .send()
+                .await
+                .map_err(|_| anyhow::anyhow!("cowagent_image_download_failed"))?;
+            if !response.status().is_success() {
+                anyhow::bail!("cowagent_image_download_failed");
+            }
+            let mime = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("image/png")
+                .split(';')
+                .next()
+                .unwrap_or("image/png")
+                .trim()
+                .to_owned();
+            ensure!(
+                mime.starts_with("image/"),
+                "cowagent_image_unsupported_type"
+            );
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|_| anyhow::anyhow!("cowagent_image_download_failed"))?;
+            ensure!(!bytes.is_empty(), "cowagent_image_download_failed");
+            ensure!(
+                bytes.len() <= MAX_REPLY_IMAGE_BYTES,
+                "cowagent_image_too_large"
+            );
+            return Ok((bytes.to_vec(), mime));
+        }
+        anyhow::bail!("cowagent_image_unsupported_url")
+    }
+
+    /// The bytes of one inbound image, as a data URL a completion can carry.
+    ///
+    /// `Ok(None)` means no copy is on disk yet. The media pipeline downloads an
+    /// image after its message commits, so one sent a moment ago is often still
+    /// `pending` here; the caller reports that instead of asking the model about
+    /// a picture it cannot see.
+    async fn cowagent_prompt_image(
+        self: &Arc<Self>,
+        account: &str,
+        message_id: &str,
+    ) -> Result<Option<String>> {
+        let core = self.clone();
+        let account = account.to_owned();
+        let message_id = message_id.to_owned();
+        // Profile copies and asset bytes are file reads, so they run off the
+        // runtime thread rather than stalling every other account's worker.
+        tokio::task::spawn_blocking(move || {
+            core.cowagent_prompt_image_blocking(&account, &message_id)
+        })
+        .await
+        .context("cowagent_image_read_stopped")?
+    }
+
+    fn cowagent_prompt_image_blocking(
+        &self,
+        account: &str,
+        message_id: &str,
+    ) -> Result<Option<String>> {
+        let assets = self.media_assets(account, message_id)?;
+        // The thumbnail is the smallest copy that still shows what the picture
+        // is, and a full original can be many megabytes once base64-encoded.
+        let picked = assets
+            .iter()
+            .filter(|asset| {
+                matches!(asset.kind, crate::MediaKind::Image) && asset.state == "available"
+            })
+            .min_by_key(|asset| match asset.variant {
+                crate::MediaVariant::Thumbnail => 0,
+                crate::MediaVariant::Standard => 1,
+                _ => 2,
+            });
+        let Some(asset) = picked else {
+            return Ok(None);
+        };
+        let content = self.media_content(account, &asset.id)?;
+        if content.bytes.len() > MAX_PROMPT_IMAGE_BYTES {
+            anyhow::bail!("cowagent_image_too_large");
+        }
+        Ok(Some(image_data_url(&content.content_type, &content.bytes)))
     }
 
     /// Read one stored message row, without the retry around it.
@@ -405,8 +767,24 @@ impl Core {
     /// Exposed as a method so the route never builds its own request: a test
     /// that measured a different code path would not tell anybody whether the
     /// real one works.
-    pub async fn cowagent_test_call(&self, endpoint: &str, key: &str, text: &str) -> Result<String> {
-        self.cowagent_complete(endpoint, key, text).await
+    pub async fn cowagent_test_call(
+        &self,
+        endpoint: &str,
+        key: &str,
+        text: &str,
+    ) -> Result<String> {
+        let reply = self
+            .cowagent_complete(
+                endpoint,
+                key,
+                &CowagentPrompt {
+                    text: text.to_owned(),
+                    images: Vec::new(),
+                },
+            )
+            .await?;
+        // The button exists to prove the endpoint answers; text is what it shows.
+        Ok(reply.text.unwrap_or_default())
     }
 
     /// Open the account's stored key for a caller outside this module.
@@ -432,10 +810,17 @@ impl Core {
     /// The error names the stage that failed, so an operator reading
     /// `cowagent.error` knows whether to check the address, the key or the
     /// service itself.
-    async fn cowagent_complete(&self, endpoint: &str, key: &str, text: &str) -> Result<String> {
+    async fn cowagent_complete(
+        &self,
+        endpoint: &str,
+        key: &str,
+        prompt: &CowagentPrompt,
+    ) -> Result<CowagentReply> {
         let url = format!("{endpoint}/v1/chat/completions");
+        // A plain string is the whole body for a text turn; a picture turns it
+        // into the content-parts array OpenAI-compatible services expect.
         let body = json!({
-            "messages": [{"role": "user", "content": text}],
+            "messages": [{"role": "user", "content": prompt_content(prompt)}],
             "stream": false,
         });
         let client = reqwest::Client::builder()
@@ -482,10 +867,45 @@ impl Core {
     }
 }
 
+/// One turn's input: the sentence to ask about and any pictures to show.
+struct CowagentPrompt {
+    text: String,
+    /// Data URLs, already checked against `MAX_PROMPT_IMAGE_BYTES`.
+    images: Vec<String>,
+}
+
+/// One picture a completion asked to send.
+///
+/// The service sends a picture two ways: inline in the content parts, and by
+/// handing its own channel a file it picked from its workspace. The second one
+/// arrives in `tool_trace` as a path on *its* machine, so the bytes have to be
+/// fetched through its file route rather than opened locally.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CowagentPicture {
+    /// A data URL or an http(s) link, as an OpenAI content part defines it.
+    Url(String),
+    /// A path on the CowAgent machine, as its `send` tool reported it.
+    File(String),
+}
+
+/// What one assistant turn asked for.
+///
+/// Pictures are parsed so a service that starts answering with content parts
+/// does not turn every reply into a protocol error. Sending them is a separate
+/// step this build does not do yet, so the caller only reports the count.
+#[derive(Debug)]
+struct CowagentReply {
+    /// The text to send, or `None` when the turn was pictures only.
+    text: Option<String>,
+    images: Vec<CowagentPicture>,
+}
+
 /// What one incoming message contributes to a CowAgent turn.
 struct CowagentIncoming {
     /// The prompt to send, or `None` when the message has no plain text.
     text: Option<String>,
+    /// The message is a still image, so the prompt is its bytes instead.
+    image: bool,
     /// Who wrote it, as the account's own ids use. A group reply @s this member.
     sender: Option<String>,
     /// Whether the bot was addressed — the only thing that lets a group turn
@@ -495,23 +915,179 @@ struct CowagentIncoming {
     mentions_known: bool,
 }
 
-/// The assistant text of one completion.
+/// One picture as a data URL.
+///
+/// Both an OpenAI content part and this endpoint read it without a second
+/// fetch, and the type travels with the bytes so the service never has to guess
+/// at a format from the extension.
+fn image_data_url(content_type: &str, bytes: &[u8]) -> String {
+    format!("data:{content_type};base64,{}", STANDARD.encode(bytes))
+}
+
+/// Percent-encode one value for a query string, keeping the unreserved set.
+///
+/// The path is a Windows path with backslashes and often a Chinese folder name,
+/// so it cannot be pasted into a URL as it is.
+fn encode_query_value(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// The image type the bytes themselves are, if they are an image at all.
+fn image_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Some("image/gif");
+    }
+    if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+/// The file extension an uploaded picture is staged under. The bytes decide the
+/// real format when the job runs; this only keeps the staged name readable.
+fn image_extension(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+/// The `content` field of one request: a plain string for text, and the
+/// content-parts array as soon as a picture travels with it.
+fn prompt_content(prompt: &CowagentPrompt) -> Value {
+    if prompt.images.is_empty() {
+        return Value::String(prompt.text.clone());
+    }
+    let mut parts = vec![json!({"type": "text", "text": prompt.text})];
+    for url in &prompt.images {
+        parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+    }
+    Value::Array(parts)
+}
+
+/// The assistant turn of one completion.
 ///
 /// The service is a separate process that can be upgraded on its own, so every
 /// part of the path is checked rather than assumed: a missing `choices`, an
-/// empty list, a `content` that is not a string (a content-parts array is the
-/// usual upgrade surprise) and a blank answer each produce a named error, never
-/// a panic and never a half-sent message.
-fn reply_from_completion(payload: &Value) -> Result<String> {
-    let content = payload
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .context("cowagent_invalid_response")?
-        .trim();
-    if content.is_empty() {
+/// empty list, a `content` that is neither a string nor a content-parts array,
+/// and a turn with no usable part each produce a named error, never a panic and
+/// never a half-sent message.
+fn reply_from_completion(payload: &Value) -> Result<CowagentReply> {
+    let message = payload
+        .pointer("/choices/0/message")
+        .context("cowagent_invalid_response")?;
+    // A turn that only hands a picture to its own channel can come back with no
+    // `content` at all (or an explicit null): the answer is entirely in the tool
+    // trace, so a missing text field is empty text rather than a broken response.
+    let mut text = String::new();
+    let mut images = Vec::new();
+    match message.get("content") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(value)) => text.push_str(value),
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                match part.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(value) = part.get("text").and_then(Value::as_str) {
+                            text.push_str(value);
+                        }
+                    }
+                    Some("image_url") => {
+                        // A picture part without a URL is a malformed turn, not a
+                        // partial one: there is nothing to report and nothing to
+                        // send, so it fails like a missing content.
+                        let url = part
+                            .pointer("/image_url/url")
+                            .and_then(Value::as_str)
+                            .context("cowagent_invalid_response")?;
+                        images.push(CowagentPicture::Url(url.to_owned()));
+                    }
+                    // A part type this build does not know is skipped: a service
+                    // may add one, and failing the turn over it would drop an
+                    // answer that is otherwise fine.
+                    _ => {}
+                }
+            }
+        }
+        // Any other shape is a really malformed turn: it says it has content and
+        // that content is not text, parts or null, which this build cannot read.
+        Some(_) => anyhow::bail!("cowagent_invalid_response"),
+    }
+    // A picture the service handed its own channel never reaches `content`; the
+    // only trace of it is the `send` tool it ran, whose result names the file.
+    images.extend(pictures_from_tool_trace(message));
+    let text = text.trim();
+    if text.is_empty() && images.is_empty() {
         anyhow::bail!("cowagent_empty_reply");
     }
-    Ok(truncate_reply(content))
+    Ok(CowagentReply {
+        text: (!text.is_empty()).then(|| truncate_reply(text)),
+        images,
+    })
+}
+
+/// The pictures one turn's tool trace says were sent.
+///
+/// Each `send` run leaves a `tool_result` whose `result` is a JSON string, not an
+/// object, so it is parsed a second time. Anything that is not a successful
+/// image send is skipped: a turn can carry a file, a voice note or a failed
+/// call, and none of those is a picture this path can send.
+fn pictures_from_tool_trace(message: &Value) -> Vec<CowagentPicture> {
+    let Some(trace) = message.get("tool_trace").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut pictures = Vec::new();
+    for entry in trace {
+        if entry.get("name").and_then(Value::as_str) != Some("send") {
+            continue;
+        }
+        if entry
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status != "success")
+        {
+            continue;
+        }
+        let Some(result) = entry.get("result").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(reported) = serde_json::from_str::<Value>(result) else {
+            continue;
+        };
+        if reported.get("type").and_then(Value::as_str) != Some("file_to_send") {
+            continue;
+        }
+        if reported.get("file_type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        let Some(path) = reported.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let path = path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        pictures.push(CowagentPicture::File(path.to_owned()));
+    }
+    pictures
 }
 
 /// Cut a reply at a character boundary so a long answer still sends.
@@ -532,7 +1108,15 @@ fn cowagent_reason(error: &anyhow::Error) -> String {
 }
 
 #[cfg(test)]
+#[path = "cowagent_worker/first_run_tests.rs"]
+mod first_run_tests;
+#[cfg(test)]
+#[path = "cowagent_worker/test_support.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::*;
     use super::*;
     use wechat_store::CowagentSettings;
 
@@ -550,131 +1134,6 @@ mod tests {
     fn the_key_purpose_is_stable() {
         // Changing this would orphan every stored key, so pin it.
         assert_eq!(KEY_PURPOSE, "cowagent-api-key:");
-    }
-
-    /// A synthetic account with one managed profile, the same shape the
-    /// projection tests build; spelled out here because that helper is private
-    /// to its module.
-    fn cowagent_fixture() -> (tempfile::TempDir, std::sync::Arc<wechat_store::Store>, std::sync::Arc<Core>) {
-        use wechat_protocol::protobuf as p;
-        use wechat_protocol::{AccountState, DeviceProfile};
-        let account_state = AccountState {
-            schema: 1,
-            device: DeviceProfile {
-                device_id: vec![b'A'; 16],
-                device_type: "UnifiedPCLinux x86_64".into(),
-                client_version: -227271398,
-            },
-            uin: 7,
-            own_username: "synthetic_self".into(),
-            cookie: vec![1; 15],
-            session_key: vec![1; 16],
-            request_key: vec![2; 24],
-            response_key: vec![3; 24],
-            auto_auth_key: p::message(&[
-                p::bytes(1, &p::buffer(b"synthetic-a")),
-                p::bytes(2, &p::buffer(b"synthetic-b")),
-            ])
-            .unwrap(),
-            key_info: vec![4; 180],
-            database_password: vec![42; 32],
-            auth_snapshot: Default::default(),
-            long_host: "long.weixin.qq.com".into(),
-            short_host: "short.weixin.qq.com".into(),
-        };
-        let temporary = tempfile::tempdir().unwrap();
-        let store = std::sync::Arc::new(
-            wechat_store::Store::open(&temporary.path().join("data")).unwrap(),
-        );
-        store.create_account("one").unwrap();
-        let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &account_state, None).unwrap();
-        core.ensure_managed_profile("one", &account_state).unwrap();
-        (temporary, store, core)
-    }
-
-    /// One inbound message, with a `msgsource` the mention reader understands.
-    fn cowagent_add(
-        from: &str,
-        body: &str,
-        source: &str,
-        sid: u64,
-        time: u32,
-    ) -> wechat_protocol::wire::SyncCommand {
-        use wechat_protocol::protobuf as p;
-        wechat_protocol::wire::SyncCommand {
-            id: 5,
-            payload: p::message(&[
-                p::uint(1, 1),
-                p::bytes(2, &p::bytes(1, from.as_bytes())),
-                p::bytes(3, &p::bytes(1, b"synthetic_self")),
-                p::uint(4, 1),
-                p::bytes(5, &p::bytes(1, body.as_bytes())),
-                p::uint(6, 0),
-                p::uint(7, 0),
-                p::bytes(8, &p::buffer(b"")),
-                p::uint(9, time as u64),
-                p::bytes(10, source.as_bytes()),
-                p::uint(12, sid),
-                p::uint(13, 9),
-            ])
-            .unwrap(),
-        }
-    }
-
-    /// The settings both tests start from, sealed through the page's own path.
-    fn cowagent_configure(
-        core: &std::sync::Arc<Core>,
-        store: &std::sync::Arc<wechat_store::Store>,
-        endpoint: &str,
-        key: &str,
-        allowlist: &[&str],
-    ) -> CowagentSettings {
-        let sealed = core.seal_cowagent_api_key("one", key).unwrap();
-        let settings = CowagentSettings {
-            enabled: true,
-            endpoint: endpoint.trim_end_matches('/').to_owned(),
-            api_key_present: true,
-            allowlist: allowlist.iter().map(|id| (*id).to_owned()).collect(),
-        };
-        store
-            .set_cowagent_settings("one", &settings, Some(&sealed))
-            .unwrap();
-        store.cowagent_settings("one").unwrap()
-    }
-
-    fn committed(store: &std::sync::Arc<wechat_store::Store>, thread: &str) -> Value {
-        store
-            .newest_events("one", 200)
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.kind == "message.committed")
-            .filter(|event| event.data["threadId"] == thread)
-            .next_back()
-            .unwrap_or_else(|| panic!("{thread} produced no committed message"))
-            .data
-    }
-
-    fn replies(store: &std::sync::Arc<wechat_store::Store>, thread: &str) -> usize {
-        store
-            .newest_events("one", 200)
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.kind == "cowagent.replied")
-            .filter(|event| event.data["threadId"] == thread)
-            .count()
-    }
-
-    fn skips(store: &std::sync::Arc<wechat_store::Store>, thread: &str) -> Vec<String> {
-        store
-            .newest_events("one", 200)
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.kind == "cowagent.skipped")
-            .filter(|event| event.data["threadId"] == thread)
-            .filter_map(|event| event.data["reason"].as_str().map(str::to_owned))
-            .collect()
     }
 
     /// End to end against the live service, through the same projection the sync
@@ -841,10 +1300,16 @@ mod tests {
             &wechat_profile::ContactProjection {
                 username: room.into(),
                 fields: [
-                    ("local_type".into(), wechat_profile::SqlValue::Integer("2".into())),
+                    (
+                        "local_type".into(),
+                        wechat_profile::SqlValue::Integer("2".into()),
+                    ),
                     ("flag".into(), wechat_profile::SqlValue::Integer("2".into())),
                     ("delete_flag".into(), wechat_profile::SqlValue::Null),
-                    ("is_in_chat_room".into(), wechat_profile::SqlValue::Integer("1".into())),
+                    (
+                        "is_in_chat_room".into(),
+                        wechat_profile::SqlValue::Integer("1".into()),
+                    ),
                 ]
                 .into_iter()
                 .collect(),
@@ -876,8 +1341,14 @@ mod tests {
             &wechat_profile::GroupProjection {
                 username: room.into(),
                 fields: [
-                    ("owner".to_string(), wechat_profile::SqlValue::Text("synthetic_self".into())),
-                    ("ext_buffer".to_string(), wechat_profile::SqlValue::Blob(STANDARD.encode(&packed))),
+                    (
+                        "owner".to_string(),
+                        wechat_profile::SqlValue::Text("synthetic_self".into()),
+                    ),
+                    (
+                        "ext_buffer".to_string(),
+                        wechat_profile::SqlValue::Blob(STANDARD.encode(&packed)),
+                    ),
                 ]
                 .into_iter()
                 .collect(),
@@ -917,10 +1388,17 @@ mod tests {
         assert_eq!(skips(&store, room), vec!["not_mentioned".to_owned()]);
 
         // The same room, this time addressed to the bot.
-        let mention = format!("<msgsource><atuserlist>{asker},synthetic_self</atuserlist></msgsource>");
+        let mention =
+            format!("<msgsource><atuserlist>{asker},synthetic_self</atuserlist></msgsource>");
         core.apply_sync_command(
             "one",
-            &cowagent_add(room, "member_a:\n@机器人 今天几点开门？", &mention, 202, 101),
+            &cowagent_add(
+                room,
+                "member_a:\n@机器人 今天几点开门？",
+                &mention,
+                202,
+                101,
+            ),
             "cowagent-group-mentioned",
             "live",
         )
@@ -929,12 +1407,19 @@ mod tests {
         let incoming = core
             .cowagent_incoming_message("one", room, asked["messageId"].as_str().unwrap())
             .unwrap();
-        assert!(incoming.mentioned && incoming.mentions_known, "the @ is read from atuserlist");
+        assert!(
+            incoming.mentioned && incoming.mentions_known,
+            "the @ is read from atuserlist"
+        );
 
         core.cowagent_answer("one", &stored, &asked)
             .await
             .expect("a mentioned room message is answered");
-        assert_eq!(replies(&store, room), 1, "the service answered exactly once");
+        assert_eq!(
+            replies(&store, room),
+            1,
+            "the service answered exactly once"
+        );
         let replied = store
             .newest_events("one", 200)
             .unwrap()
@@ -944,8 +1429,7 @@ mod tests {
             .next_back()
             .unwrap();
         assert_eq!(
-            replied.data["mentioned"],
-            true,
+            replied.data["mentioned"], true,
             "the reply was sent as an @, not a bare line"
         );
         assert!(
@@ -962,9 +1446,13 @@ mod tests {
             )
             .expect("the send was queued under the message's own key");
         let sealed = store.send_payload("one", &intent.id).unwrap();
-        let payload: crate::runtime::SendPayload =
-            serde_json::from_slice(&core.vault.open_record("one", "send-payload", &sealed).unwrap())
-                .unwrap();
+        let payload: crate::runtime::SendPayload = serde_json::from_slice(
+            &core
+                .vault
+                .open_record("one", "send-payload", &sealed)
+                .unwrap(),
+        )
+        .unwrap();
         let resolved = payload.mentions.expect("the send carries mentions");
         assert_eq!(
             resolved.request.user_ids,
@@ -977,17 +1465,21 @@ mod tests {
             resolved.text
         );
         assert!(
-            resolved.source.contains(&format!("<atuserlist>{asker}</atuserlist>")),
+            resolved
+                .source
+                .contains(&format!("<atuserlist>{asker}</atuserlist>")),
             "the wire @ list carries the asker: {}",
             resolved.source
         );
     }
 
-    /// The retry exists for exactly one reason: a profile rewritten under the
-    /// read. Each case below is what falsifies it — without the retry the first
-    /// and last assertions fail, and with an over-eager retry the middle one does.
+    /// The retry exists for exactly two momentary causes: a profile rewritten
+    /// under the read, and a copy that could not be taken at all. Each case
+    /// below is what falsifies it — without the retry the recovered assertions
+    /// fail, with an over-eager retry the permanent one does, and with no
+    /// ceiling the never-clearing ones hang instead of reporting.
     #[test]
-    fn a_rewritten_profile_is_read_again_but_other_failures_are_not() {
+    fn a_momentary_profile_failure_is_read_again_but_other_failures_are_not() {
         // One race, then success: the message survives.
         let mut attempts = 0;
         let recovered = with_profile_retry(Duration::from_secs(1), Duration::ZERO, || {
@@ -1002,6 +1494,21 @@ mod tests {
         assert_eq!(recovered, "row");
         assert_eq!(attempts, 2, "the race is retried exactly once more");
 
+        // A snapshot that could not be taken is the other momentary cause, and
+        // it takes the same path: the same budget, the same gap, one more try.
+        let mut attempts = 0;
+        let recovered = with_profile_retry(Duration::from_secs(1), Duration::ZERO, || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(wechat_profile::ProfileError::Io(std::io::Error::other("held open")).into())
+            } else {
+                Ok("row")
+            }
+        })
+        .unwrap();
+        assert_eq!(recovered, "row");
+        assert_eq!(attempts, 2, "an io failure is retried exactly once more");
+
         // A permanent failure must not be retried at all, or every broken key
         // would hold the worker for the whole budget before reporting.
         let mut attempts = 0;
@@ -1010,16 +1517,23 @@ mod tests {
             Err::<(), anyhow::Error>(wechat_profile::ProfileError::KeysMissing.into())
         })
         .unwrap_err();
-        assert_eq!(attempts, 1, "a non-race failure is reported on the first try");
+        assert_eq!(
+            attempts, 1,
+            "a non-transient failure is reported on the first try"
+        );
         assert!(error.to_string().contains("protected keys file is missing"));
 
         // A race that never clears gives up inside the budget instead of hanging.
         let mut attempts = 0;
         let started = std::time::Instant::now();
-        let error = with_profile_retry(Duration::from_millis(120), Duration::from_millis(20), || {
-            attempts += 1;
-            Err::<(), anyhow::Error>(wechat_profile::ProfileError::SourceChanged.into())
-        })
+        let error = with_profile_retry(
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+            || {
+                attempts += 1;
+                Err::<(), anyhow::Error>(wechat_profile::ProfileError::SourceChanged.into())
+            },
+        )
         .unwrap_err();
         assert!(attempts > 1, "it kept trying while the budget lasted");
         assert!(
@@ -1027,15 +1541,316 @@ mod tests {
             "it stopped at the budget, not somewhere open-ended"
         );
         assert!(error.to_string().contains("profile changed"));
+
+        // The io cause obeys the same ceiling: it retries while the budget
+        // lasts and then reports, rather than blocking the worker forever.
+        let mut attempts = 0;
+        let started = std::time::Instant::now();
+        let error = with_profile_retry(
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+            || {
+                attempts += 1;
+                Err::<(), anyhow::Error>(
+                    wechat_profile::ProfileError::Io(std::io::Error::other("held open")).into(),
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(
+            attempts > 1,
+            "the io failure is retried while the budget lasts"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the io failure stops at the same budget"
+        );
+        assert!(error
+            .to_string()
+            .contains("profile filesystem operation failed"));
+    }
+
+    #[tokio::test]
+    async fn a_data_url_is_decoded_and_any_other_url_is_refused() {
+        let (_temporary, _store, core) = cowagent_fixture();
+        let (bytes, mime) = core
+            .cowagent_fetch_reply_image(
+                "http://127.0.0.1:1",
+                &CowagentPicture::Url("data:image/png;base64,iVBORw==".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes, vec![0x89, b'P', b'N', b'G']);
+        assert_eq!(mime, "image/png");
+
+        // Each of these is a shape this path refuses rather than guesses at: a
+        // non-image type, broken base64, a data URL without base64, and schemes
+        // it never fetches. A picture that reaches WeChat because of a guess
+        // would be worse than one reported unsent.
+        for url in [
+            "data:text/plain;base64,aGk=",
+            "data:image/png;base64,!!!",
+            "data:image/png,notbase64",
+            "file:///etc/passwd",
+            "ftp://example.test/a.png",
+        ] {
+            let error = core
+                .cowagent_fetch_reply_image("http://127.0.0.1:1", &CowagentPicture::Url(url.into()))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("cowagent_image_"),
+                "{url} produced {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_picture_is_read_through_the_service_file_route() {
+        let (_temporary, _store, core) = cowagent_fixture();
+        // Nothing listens on port 1, so this proves the path goes out over HTTP
+        // rather than opening the file locally.
+        let error = core
+            .cowagent_fetch_reply_image(
+                "http://127.0.0.1:1",
+                &CowagentPicture::File(r"C:\cow\knowledge\a.png".into()),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "cowagent_image_download_failed");
     }
 
     #[test]
-    fn only_a_well_formed_completion_becomes_a_reply() {
-        let reply = |body: Value| reply_from_completion(&body);
+    fn only_real_image_bytes_pass_the_magic_check() {
         assert_eq!(
-            reply(json!({"choices": [{"message": {"content": "  收到  "}}]})).unwrap(),
-            "收到"
+            image_magic(&[0x89, b'P', b'N', b'G', 0, 0]),
+            Some("image/png")
         );
+        assert_eq!(image_magic(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(image_magic(b"GIF89a...."), Some("image/gif"));
+        assert_eq!(
+            image_magic(b"RIFF\x00\x00\x00\x00WEBPVP8 "),
+            Some("image/webp")
+        );
+        // The point of the check: a path the model chose is not trusted to be an
+        // image just because the header said so.
+        assert_eq!(image_magic(b"#!/bin/sh\n"), None);
+        assert_eq!(image_magic(b""), None);
+        assert_eq!(image_magic(b"RIFF\x00\x00\x00\x00WAVEfmt "), None);
+    }
+
+    #[test]
+    fn a_picture_only_turn_without_content_is_still_a_reply() {
+        // CowAgent can answer a picture-only turn with no `content` at all: the
+        // message holds just the `send` tool it ran. That is a complete answer,
+        // and failing it as `cowagent_invalid_response` would drop the picture.
+        let sent = || {
+            json!([{
+                "type": "tool_result",
+                "name": "send",
+                "result": "{\"type\":\"file_to_send\",\"file_type\":\"image\",
+                            \"path\":\"C:\\\\Users\\\\Administrator\\\\cow\\\\a.png\",\"size\":93371}",
+                "status": "success"
+            }])
+        };
+
+        let absent = reply_from_completion(&json!({
+            "choices": [{"message": {"tool_trace": sent()}}]
+        }))
+        .expect("a turn with no content but a sent picture is a reply");
+        assert_eq!(absent.text, None);
+        assert_eq!(absent.images.len(), 1);
+        assert!(matches!(absent.images[0], CowagentPicture::File(_)));
+
+        let null = reply_from_completion(&json!({
+            "choices": [{"message": {"content": null, "tool_trace": sent()}}]
+        }))
+        .expect("an explicit null content is the same as a missing one");
+        assert_eq!(null.text, None);
+        assert_eq!(null.images.len(), 1);
+
+        // No content and no picture is still an empty turn, not an error path
+        // that pretends something arrived.
+        let error = reply_from_completion(&json!({"choices": [{"message": {}}]}))
+            .expect_err("nothing to say and nothing to send");
+        assert_eq!(error.to_string(), "cowagent_empty_reply");
+
+        // Text still behaves exactly as before when it is present.
+        let text = reply_from_completion(&json!({
+            "choices": [{"message": {"content": "图已发送", "tool_trace": sent()}}]
+        }))
+        .unwrap();
+        assert_eq!(text.text.as_deref(), Some("图已发送"));
+        assert_eq!(text.images.len(), 1);
+    }
+
+    #[test]
+    fn a_sent_file_becomes_a_picture_from_the_tool_trace() {
+        let trace = |entries: Value| {
+            reply_from_completion(&json!({
+                "choices": [{"message": {"content": "图已发送", "tool_trace": entries}}]
+            }))
+        };
+
+        // One `send` run: its result is a JSON string, so it is parsed a second
+        // time and the path it names becomes the picture to send.
+        let one = trace(json!([{
+            "type": "tool_result",
+            "name": "send",
+            "arguments": {"path": "knowledge/assets/generic-setup/generic-config-card.png"},
+            "result": "{\"type\":\"file_to_send\",\"file_type\":\"image\",
+                        \"path\":\"C:\\\\Users\\\\Administrator\\\\cow\\\\knowledge\\\\assets\\\\generic-setup\\\\generic-config-card.png\",
+                        \"file_name\":\"generic-config-card.png\",\"mime_type\":\"image/png\",\"size\":93371}",
+            "status": "success"
+        }]))
+        .unwrap();
+        assert_eq!(
+            one.images,
+            vec![CowagentPicture::File(
+                r"C:\Users\Administrator\cow\knowledge\assets\generic-setup\generic-config-card.png"
+                    .into()
+            )]
+        );
+
+        // Two sends in one turn keep their order: a reply that carries the step
+        // one and step two pictures must not arrive reversed or half-missing.
+        let two = trace(json!([
+            {"name": "send", "status": "success",
+             "result": "{\"type\":\"file_to_send\",\"file_type\":\"image\",\"path\":\"C:\\\\a.png\"}"},
+            {"name": "send", "status": "success",
+             "result": "{\"type\":\"file_to_send\",\"file_type\":\"image\",\"path\":\"C:\\\\b.png\"}"}
+        ]))
+        .unwrap();
+        assert_eq!(
+            two.images,
+            vec![
+                CowagentPicture::File(r"C:\a.png".into()),
+                CowagentPicture::File(r"C:\b.png".into())
+            ]
+        );
+
+        // Everything below is a trace that is not an image send, and each one is
+        // skipped rather than failing the turn: a file, a voice note, a failed
+        // call, a result that is not JSON, and a missing path.
+        let skipped = trace(json!([
+            {"name": "send", "status": "success",
+             "result": "{\"type\":\"file_to_send\",\"file_type\":\"file\",\"path\":\"C:\\\\a.pdf\"}"},
+            {"name": "send", "status": "success",
+             "result": "{\"type\":\"file_to_send\",\"file_type\":\"voice\",\"path\":\"C:\\\\a.mp3\"}"},
+            {"name": "send", "status": "error",
+             "result": "{\"type\":\"file_to_send\",\"file_type\":\"image\",\"path\":\"C:\\\\a.png\"}"},
+            {"name": "send", "status": "success", "result": "not json"},
+            {"name": "send", "status": "success",
+             "result": "{\"type\":\"file_to_send\",\"file_type\":\"image\",\"path\":\"  \"}"},
+            {"name": "bash", "status": "success", "result": "{\"type\":\"file_to_send\",\"file_type\":\"image\",\"path\":\"C:\\\\a.png\"}"}
+        ]))
+        .unwrap();
+        assert!(skipped.images.is_empty());
+        assert_eq!(skipped.text.as_deref(), Some("图已发送"));
+
+        // No trace at all is the ordinary text answer, not an error.
+        let none =
+            reply_from_completion(&json!({"choices": [{"message": {"content": "收到"}}]})).unwrap();
+        assert!(none.images.is_empty());
+    }
+
+    /// Reads one real picture through a running CowAgent's file route.
+    ///
+    /// Skipped unless `COWAGENT_TEST_ENDPOINT` and `COWAGENT_TEST_IMAGE` are set,
+    /// the second being an absolute path on the CowAgent machine. This is the
+    /// step that proves the bytes travel over HTTP and come back as an image.
+    #[tokio::test]
+    async fn a_real_picture_is_fetched_from_the_service_file_route() {
+        let (Ok(endpoint), Ok(path)) = (
+            std::env::var("COWAGENT_TEST_ENDPOINT"),
+            std::env::var("COWAGENT_TEST_IMAGE"),
+        ) else {
+            eprintln!("skipping: COWAGENT_TEST_ENDPOINT / COWAGENT_TEST_IMAGE are not set");
+            return;
+        };
+        let (_temporary, _store, core) = cowagent_fixture();
+        let (bytes, mime) = core
+            .cowagent_fetch_reply_image(&endpoint, &CowagentPicture::File(path.clone()))
+            .await
+            .expect("the file route returns the picture");
+        assert!(bytes.len() > 1024, "a real picture, not an error page");
+        assert_eq!(mime, image_magic(&bytes).expect("the bytes are an image"));
+        eprintln!("fetched {} bytes of {mime} from {path}", bytes.len());
+    }
+
+    #[test]
+    fn a_picture_keeps_a_readable_extension() {
+        assert_eq!(image_extension("image/png"), "png");
+        assert_eq!(image_extension("image/jpeg"), "jpg");
+        assert_eq!(image_extension("image/gif"), "gif");
+        assert_eq!(image_extension("image/webp"), "webp");
+        // An unknown type still gets a staged name; the job checks the bytes.
+        assert_eq!(image_extension("application/octet-stream"), "png");
+    }
+
+    #[test]
+    fn a_picture_travels_as_a_data_url_and_a_content_part() {
+        // The bytes are inlined under the type they were stored with; a service
+        // reading it must not have to sniff the format.
+        assert_eq!(
+            image_data_url("image/png", &[0x89, b'P', b'N', b'G']),
+            "data:image/png;base64,iVBORw=="
+        );
+
+        // Text alone stays the plain string every service accepts.
+        let text_only = CowagentPrompt {
+            text: "你好".into(),
+            images: Vec::new(),
+        };
+        assert_eq!(prompt_content(&text_only), json!("你好"));
+
+        // One picture turns it into the parts array, text first.
+        let with_picture = CowagentPrompt {
+            text: "看图".into(),
+            images: vec!["data:image/png;base64,AA".into()],
+        };
+        assert_eq!(
+            prompt_content(&with_picture),
+            json!([
+                {"type": "text", "text": "看图"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_completion_becomes_the_text_and_pictures_it_carries() {
+        // A plain string content is the shape every service speaks.
+        let plain =
+            reply_from_completion(&json!({"choices": [{"message": {"content": "  收到  "}}]}))
+                .unwrap();
+        assert_eq!(plain.text.as_deref(), Some("收到"));
+        assert!(plain.images.is_empty());
+
+        // Content parts are what a service uses once it answers with pictures.
+        // Failing the whole turn over the array would lose a fine answer, so the
+        // text and the picture both have to survive.
+        let parts = reply_from_completion(&json!({"choices": [{"message": {"content": [
+            {"type": "text", "text": "  看图  "},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}},
+        ]}}]}))
+        .unwrap();
+        assert_eq!(parts.text.as_deref(), Some("看图"));
+        assert_eq!(
+            parts.images,
+            vec![CowagentPicture::Url("data:image/png;base64,AA".into())]
+        );
+
+        // A picture with no sentence is a real answer, not an empty one.
+        let picture_only = reply_from_completion(&json!({"choices": [{"message": {"content": [
+            {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}},
+        ]}}]}))
+        .unwrap();
+        assert_eq!(picture_only.text, None);
+        assert_eq!(picture_only.images.len(), 1);
+
         // Every one of these is a service that is not speaking the protocol, and
         // each must fail with a reason rather than an empty reply.
         for body in [
@@ -1044,16 +1859,41 @@ mod tests {
             json!({"choices": [{}]}),
             json!({"choices": [{"message": {}}]}),
             json!({"choices": [{"message": {"content": 42}}]}),
-            json!({"choices": [{"message": {"content": [{"type": "text", "text": "hi"}]}}]}),
             json!({"choices": [{"message": {"content": null}}]}),
             json!({"choices": [{"message": {"content": "   "}}]}),
+            json!({"choices": [{"message": {"content": []}}]}),
+            json!({"choices": [{"message": {"content": [{"type": "text", "text": "  "}]}}]}),
+            json!({"choices": [{"message": {"content": [{"type": "image_url", "image_url": {}}]}}]}),
         ] {
-            let error = reply(body.clone()).unwrap_err().to_string();
+            let error = reply_from_completion(&body).unwrap_err().to_string();
             assert!(
                 error == "cowagent_invalid_response" || error == "cowagent_empty_reply",
                 "{body} produced {error}"
             );
         }
+    }
+
+    #[test]
+    fn an_image_message_becomes_a_picture_prompt_and_not_text() {
+        let (_temporary, store, core) = cowagent_fixture();
+        core.apply_sync_command(
+            "one",
+            &cowagent_add_image("peer", 301, 100),
+            "cowagent-image-inbound",
+            "live",
+        )
+        .unwrap();
+        let data = committed(&store, "peer");
+        let message_id = data["messageId"].as_str().unwrap();
+        let incoming = core
+            .cowagent_incoming_message("one", "peer", message_id)
+            .unwrap();
+        // The row is the only place the type lives, so recognising a picture has
+        // to come from it rather than from the event.
+        assert!(incoming.image, "type 3 must be read as a picture");
+        assert_eq!(incoming.text, None, "an image carries no prompt text");
+        // A direct chat needs no @, so the picture may wake the bot at all.
+        assert!(incoming.mentioned && incoming.mentions_known);
     }
 
     #[test]
@@ -1068,10 +1908,22 @@ mod tests {
         // Each missing part on its own makes the account inert, so a half-filled
         // page never answers anybody.
         for broken in [
-            CowagentSettings { enabled: false, ..complete.clone() },
-            CowagentSettings { endpoint: String::new(), ..complete.clone() },
-            CowagentSettings { api_key_present: false, ..complete.clone() },
-            CowagentSettings { allowlist: vec![], ..complete.clone() },
+            CowagentSettings {
+                enabled: false,
+                ..complete.clone()
+            },
+            CowagentSettings {
+                endpoint: String::new(),
+                ..complete.clone()
+            },
+            CowagentSettings {
+                api_key_present: false,
+                ..complete.clone()
+            },
+            CowagentSettings {
+                allowlist: vec![],
+                ..complete.clone()
+            },
         ] {
             assert!(!broken.is_usable());
         }

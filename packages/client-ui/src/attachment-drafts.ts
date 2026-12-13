@@ -1,4 +1,9 @@
-import type { MediaOutbox, SendQuality } from "./media-outbox.ts";
+import type { ImageSendQuality, VideoSendQuality } from "@agent-wechat/shared";
+import {
+  DEFAULT_SEND_QUALITIES,
+  type MediaOutbox,
+  type SendQualities,
+} from "./media-outbox.ts";
 import {
   MAX_COMPOSER_ATTACHMENTS,
   reviewAttachments,
@@ -10,8 +15,9 @@ import { t } from "./i18n.ts";
 export type StagedAttachment = ReviewedAttachment & { id: string };
 export type AttachmentDraft = {
   files: readonly StagedAttachment[];
-  /** One choice for every staged image and video, as in the official client. */
-  quality: SendQuality;
+  /** Kept per kind: pictures default to their own bytes, videos to the prepared copy. */
+  imageQuality: ImageSendQuality;
+  videoQuality: VideoSendQuality;
   submission?: string;
 };
 export type AttachmentBatch = AttachmentDraft & {
@@ -19,7 +25,7 @@ export type AttachmentBatch = AttachmentDraft & {
   thread: string;
   submission: string;
 };
-const empty: AttachmentDraft = { files: [], quality: "normal" };
+const empty: AttachmentDraft = { files: [], ...DEFAULT_SEND_QUALITIES };
 const key = (account: string, thread: string) =>
   JSON.stringify([account, thread]);
 
@@ -72,10 +78,15 @@ export class AttachmentDrafts {
     const files = draft.files.filter((item) => item.id !== id);
     this.put(account, thread, files.length ? { ...draft, files } : undefined);
   }
-  quality(account: string, thread: string, quality: SendQuality) {
+  imageQuality(account: string, thread: string, quality: ImageSendQuality) {
     const draft = this.get(account, thread);
     if (!draft.submission && draft.files.length)
-      this.put(account, thread, { ...draft, quality });
+      this.put(account, thread, { ...draft, imageQuality: quality });
+  }
+  videoQuality(account: string, thread: string, quality: VideoSendQuality) {
+    const draft = this.get(account, thread);
+    if (!draft.submission && draft.files.length)
+      this.put(account, thread, { ...draft, videoQuality: quality });
   }
   claim(account: string, thread: string): AttachmentBatch | null {
     const draft = this.get(account, thread);
@@ -99,7 +110,8 @@ export class AttachmentDrafts {
         ? undefined
         : {
             files: batch.files,
-            quality: batch.quality,
+            imageQuality: batch.imageQuality,
+            videoQuality: batch.videoQuality,
           },
     );
     return true;
@@ -122,6 +134,10 @@ export async function sendAttachmentBatch(
   outbox: Pick<MediaOutbox, "send">,
   batch: AttachmentBatch,
 ) {
+  const qualities: SendQualities = {
+    imageQuality: batch.imageQuality,
+    videoQuality: batch.videoQuality,
+  };
   for (const item of batch.files)
-    await outbox.send(batch.thread, item.file, item.kind, batch.quality);
+    await outbox.send(batch.thread, item.file, item.kind, qualities);
 }

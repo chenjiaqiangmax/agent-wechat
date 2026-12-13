@@ -107,7 +107,10 @@ test("original video keeps its quality and key through uncertain admission and r
     },
   };
   const first = new MediaOutbox(client, "a", saved);
-  await first.send("mei", selected, "video", "original");
+  await first.send("mei", selected, "video", {
+    imageQuality: "original",
+    videoQuality: "original",
+  });
   const pending = first.snapshot()[0];
   assert.equal(pending.videoQuality, "original");
   assert.equal(pending.uncertain, true);
@@ -137,13 +140,16 @@ test("normal video is the default and mixed attachments do not receive video qua
   }, "a", storage());
   t.after(() => outbox.close());
   await outbox.send("mei", file(), "video");
-  await outbox.send("mei", file(), "file", "original");
+  await outbox.send("mei", file(), "file", {
+    imageQuality: "original",
+    videoQuality: "original",
+  });
   assert.equal(requests[0].videoQuality, "normal");
   assert.equal("videoQuality" in requests[1], false);
   assert.equal("imageQuality" in requests[1], false);
   assert.equal("videoQuality" in outbox.snapshot()[1], false);
 });
-test("original images ask for the full-resolution copy and standard images keep the default request", async (t) => {
+test("images ask for the full-resolution copy by default and the smaller copy only when named", async (t) => {
   const saved = storage(), requests = [];
   const outbox = new MediaOutbox({
     upload: async () => ({ id: "source-1" }),
@@ -154,13 +160,16 @@ test("original images ask for the full-resolution copy and standard images keep 
   }, "a", saved);
   t.after(() => outbox.close());
   const photo = () => new File(["synthetic JPEG"], "photo.jpg", { type: "image/jpeg" });
-  await outbox.send("mei", photo(), "image", "original");
+  await outbox.send("mei", photo(), "image", {
+    imageQuality: "standard",
+    videoQuality: "normal",
+  });
   await outbox.send("mei", photo(), "image");
-  assert.equal(requests[0].imageQuality, "original");
+  assert.equal(requests[0].imageQuality, "standard");
   assert.equal("videoQuality" in requests[0], false);
-  assert.equal("imageQuality" in requests[1], false, "standard is the hub's default, so it is not named");
-  assert.equal(saved.read()[0].imageQuality, "original");
-  assert.equal("imageQuality" in saved.read()[1], false);
+  assert.equal(requests[1].imageQuality, "original", "an omitted quality is the full-size copy");
+  assert.equal(saved.read()[0].imageQuality, "standard");
+  assert.equal(saved.read()[1].imageQuality, "original");
 });
 test("late upload cancellation cannot submit an attachment", async (t) => {
   const late = deferred();

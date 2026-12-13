@@ -134,6 +134,22 @@ export type NativeCowagentTestResult = {
   error?: string | null;
   durationMs: number;
 };
+/** One address that proved it is CowAgent. */
+export type NativeCowagentCandidate = {
+  endpoint: string;
+  port: number;
+  /** `log` (named by ~/.cow/run.log), `default` (9876) or `scan` (a listener). */
+  source: "log" | "default" | "scan";
+};
+/** The result of one search for the CowAgent backend on this machine. */
+export type NativeCowagentDiscovery = {
+  found: NativeCowagentCandidate[];
+  /** How many addresses were probed, so a slow answer can be explained. */
+  scanned: number;
+  elapsedMs: number;
+  /** The port ~/.cow/run.log names, when it names one. */
+  logPort?: number | null;
+};
 export type NativeBroadcastTargetResult = {
   threadId: string;
   ok: boolean;
@@ -296,6 +312,15 @@ export class NativeWeChatClient {
    */
   testCowagent(accountId: string, input: NativeCowagentTestInput, signal?: AbortSignal): Promise<NativeCowagentTestResult> {
     return this.request(`v1/accounts/${id(accountId)}/cowagent/test`, { method: "POST", body: JSON.stringify(input), signal });
+  }
+  /**
+   * Find the CowAgent backend running on this machine.
+   *
+   * Read-only: nothing is saved, CowAgent's own files are untouched, and no key
+   * is returned. Every address in the answer has been proven to be CowAgent.
+   */
+  discoverCowagent(accountId: string, signal?: AbortSignal): Promise<NativeCowagentDiscovery> {
+    return this.request(`v1/accounts/${id(accountId)}/cowagent/discover`, { method: "POST", signal });
   }
   /** Scheduled group messages for one account. Every task carries its own schedule. */
   broadcastTasks(accountId: string, signal?: AbortSignal): Promise<{ items: NativeBroadcastTask[] }> {

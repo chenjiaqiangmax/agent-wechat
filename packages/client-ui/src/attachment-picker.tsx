@@ -112,11 +112,13 @@ export function AttachmentPicker({
 export function AttachmentTray({
   draft,
   remove,
-  quality,
+  imageQuality,
+  videoQuality,
 }: {
   draft: AttachmentDraft;
   remove: (id: string) => void;
-  quality: (original: boolean) => void;
+  imageQuality: (quality: "standard" | "original") => void;
+  videoQuality: (quality: "normal" | "original") => void;
 }) {
   if (!draft.files.length) return null;
   const images = draft.files.some((item) => item.kind === "image"),
@@ -146,15 +148,32 @@ export function AttachmentTray({
       </ul>
       {(images || videos) && (
         <div className="composer-original-quality">
-          <label>
-            <input
-              type="checkbox"
-              checked={draft.quality === "original"}
-              disabled={!!draft.submission}
-              onChange={(event) => quality(event.target.checked)}
-            />
-            {t("attachmentPicker.originalMediaQuality")}
-          </label>
+          {images && (
+            <label>
+              <input
+                type="checkbox"
+                checked={draft.imageQuality === "original"}
+                disabled={!!draft.submission}
+                onChange={(event) =>
+                  imageQuality(event.target.checked ? "original" : "standard")
+                }
+              />
+              {t("attachmentPicker.sendImagesAtFullSize")}
+            </label>
+          )}
+          {videos && (
+            <label>
+              <input
+                type="checkbox"
+                checked={draft.videoQuality === "original"}
+                disabled={!!draft.submission}
+                onChange={(event) =>
+                  videoQuality(event.target.checked ? "original" : "normal")
+                }
+              />
+              {t("attachmentPicker.includeUnchangedVideoFileAlongside")}
+            </label>
+          )}
           <ComposerHelp
             label={t("attachmentPicker.aboutOriginalMediaQuality")}
           >

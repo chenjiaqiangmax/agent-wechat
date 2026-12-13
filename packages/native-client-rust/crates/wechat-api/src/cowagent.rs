@@ -50,6 +50,7 @@ pub(super) fn routes() -> Router<App> {
         .api_route("/v1/accounts/{a}/cowagent", get(show).put(replace))
         .api_route("/v1/accounts/{a}/cowagent/calls", get(calls))
         .api_route("/v1/accounts/{a}/cowagent/test", post(test))
+        .api_route("/v1/accounts/{a}/cowagent/discover", post(discover))
 }
 
 /// The log page's paging parameters.
@@ -153,6 +154,24 @@ async fn test(
         "error": failure,
         "durationMs": duration_ms,
     })))
+}
+
+/// Find the CowAgent backend running on this machine.
+///
+/// Read-only and `read` scoped: it writes no policy, does not touch CowAgent's
+/// files, and returns no key. The address it reports has already been proven to
+/// be CowAgent, so a caller can put it straight into the endpoint field.
+async fn discover(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path(a): Path<String>,
+) -> ApiResult<Json<Value>> {
+    c.require(Some(&a), "read")?;
+    app.core.store.account(&a)?;
+    let search = wechat_core::cowagent_discovery::discover()
+        .await
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "cowagent_discovery_failed"))?;
+    Ok(Json(json!(search)))
 }
 
 async fn show(

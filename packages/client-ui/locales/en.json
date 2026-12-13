@@ -47,15 +47,15 @@
     "dropAttach": "Drop to attach",
     "file": "File",
     "image": "Image",
-    "includeFullResolutionImage": "Include each image at full resolution alongside the compressed copy. JPEG files are sent unchanged, including any camera or location details they contain.",
+    "includeFullResolutionImage": "Send each picture at its own resolution, without compression, scaling or re-encoding. JPEG files go out unchanged.",
     "includeUnchangedVideoFileAlongside": "Include the unchanged video file alongside the playback copy.",
-    "originalMediaQuality": "Original media quality",
     "remove": "Remove {{name}}",
     "stagedAttachments": "Staged attachments",
     "stagedImage": "Staged image",
     "stagedVideo": "Staged video",
     "video": "Video",
-    "videoPreviewUnavailable": "Video preview unavailable."
+    "videoPreviewUnavailable": "Video preview unavailable.",
+    "sendImagesAtFullSize": "Send images at full size"
   },
   "composerAttachments": {
     "byteCount": "{{value}} bytes",
@@ -1191,6 +1191,17 @@
     "testFailed": "The test call failed.",
     "testHint": "Sends one real request with the address and key on this page. Nothing is saved and no message is sent.",
     "testNeedsEndpoint": "Fill in the endpoint first.",
-    "testReplied": "The log has a new entry. Open the Log tab to see it."
+    "testReplied": "The log has a new entry. Open the Log tab to see it.",
+    "discover": "Find it",
+    "discovering": "Searching…",
+    "discoverFailed": "Search failed",
+    "discoverNone": "No CowAgent is running: {{scanned}} addresses probed in {{ms}} ms. Start CowAgent, or type the address yourself.",
+    "discoverOne": "Found CowAgent at {{endpoint}} (from {{source}}). Not saved yet.",
+    "discoverMany": "Several CowAgent addresses answered; pick one:",
+    "discoverSource": {
+      "log": "the port in run.log",
+      "default": "the default port 9876",
+      "scan": "a listening port"
+    }
   }
 }

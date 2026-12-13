@@ -464,9 +464,9 @@ fn media_request_hash(
     if let Some(quality) = request.video_quality {
         normalized["videoQuality"] = serde_json::to_value(quality)?;
     }
-    // Omitted and `standard` are the same request, so only `original` is hashed.
-    if request.image_quality == Some(ImageSendQuality::Original) {
-        normalized["imageQuality"] = serde_json::to_value(ImageSendQuality::Original)?;
+    // Omitted and `original` are the same request, so only `standard` is hashed.
+    if request.image_quality == Some(ImageSendQuality::Standard) {
+        normalized["imageQuality"] = serde_json::to_value(ImageSendQuality::Standard)?;
     }
     Ok(digest(&serde_json::to_vec(&normalized)?))
 }
@@ -501,6 +501,60 @@ pub(crate) struct CachedPreview {
     pub sha256: String,
 }
 
+/// Queue depth senders do not exceed on their own initiative: they wait while
+/// this many media jobs are already queued or running. The store refuses a new
+/// job at 100, and keeping a margin leaves room for the chat media a person is
+/// sending in the same minutes.
+pub(crate) const MEDIA_QUEUE_ROOM: usize = 60;
+/// First wait after `media_queue_full`, doubling per attempt up to the cap.
+pub(crate) const MEDIA_BACKOFF_START: Duration = Duration::from_secs(2);
+pub(crate) const MEDIA_BACKOFF_CEILING: Duration = Duration::from_secs(20);
+
+/// Whether a send failure is the media queue refusing the job rather than a
+/// problem with the message itself. Only that code is worth waiting out; every
+/// other failure is the caller's own and must not be retried in place.
+pub(crate) fn is_media_queue_full(error: &anyhow::Error) -> bool {
+    error.to_string() == "media_queue_full"
+}
+
+/// Wait until the media queue has room for another job.
+///
+/// Returns `false` when the deadline passed with the queue still full, so the
+/// caller records the failure instead of dropping the work. A queue that cannot
+/// drain (a media worker that died) ends the same way.
+pub(crate) fn wait_for_media_queue_room(
+    core: &Arc<Core>,
+    account: &str,
+    deadline: std::time::Instant,
+) -> bool {
+    let mut wait = MEDIA_BACKOFF_START;
+    loop {
+        let pending = core.store.pending_media_job_count(account).unwrap_or(0);
+        if pending < MEDIA_QUEUE_ROOM || std::time::Instant::now() >= deadline {
+            return pending < MEDIA_QUEUE_ROOM;
+        }
+        std::thread::sleep(wait.min(MEDIA_BACKOFF_CEILING));
+        wait = (wait * 2).min(MEDIA_BACKOFF_CEILING);
+    }
+}
+
+/// The same wait for a caller that is an async task and must not block a
+/// runtime thread.
+pub(crate) async fn wait_for_media_queue_room_async(
+    core: &Arc<Core>,
+    account: &str,
+    deadline: std::time::Instant,
+) -> bool {
+    let mut wait = MEDIA_BACKOFF_START;
+    loop {
+        let pending = core.store.pending_media_job_count(account).unwrap_or(0);
+        if pending < MEDIA_QUEUE_ROOM || std::time::Instant::now() >= deadline {
+            return pending < MEDIA_QUEUE_ROOM;
+        }
+        tokio::time::sleep(wait.min(MEDIA_BACKOFF_CEILING)).await;
+        wait = (wait * 2).min(MEDIA_BACKOFF_CEILING);
+    }
+}
 impl Core {
     pub fn upload_source(
         &self,
@@ -7392,6 +7446,38 @@ mod tests {
         assert!(compact.len() <= 65520 && compact != source);
     }
     #[test]
+    fn an_omitted_image_quality_sends_the_source_bytes() {
+        // The path a caller takes when it names no quality: the same unwrap the
+        // send path applies, so this fails the moment the default stops meaning
+        // "the picture as it is".
+        let source = photo(3000, 2000, image::ImageFormat::Jpeg);
+        assert!(source.len() > 65520);
+        let request = MediaSendRequest {
+            thread_id: "mei".into(),
+            kind: MediaKind::Image,
+            source_id: "source".into(),
+            standard_source_id: None,
+            thumbnail_source_id: None,
+            play_seconds: None,
+            duration_ms: None,
+            video_quality: None,
+            image_quality: None,
+        };
+        let quality = request.image_quality.unwrap_or_default();
+        let (original, _, _) = image_variants(
+            &source,
+            None,
+            None,
+            ImageVariantSizing::DownscaleOnly,
+            quality,
+        )
+        .unwrap();
+        assert_eq!(
+            original, source,
+            "an unnamed quality must keep the source bytes"
+        );
+    }
+    #[test]
     fn original_image_quality_converts_other_formats_at_full_resolution() {
         let source = photo(2048, 1536, image::ImageFormat::Png);
         let (original, standard, thumbnail) = original_variants(&source);
@@ -7421,20 +7507,24 @@ mod tests {
         assert_eq!((upload.thumbnail.width, upload.thumbnail.height), (80, 160));
     }
     #[test]
-    fn image_send_quality_defaults_to_standard() {
-        assert_eq!(ImageSendQuality::default(), ImageSendQuality::Standard);
+    fn image_send_quality_defaults_to_original() {
+        // An omitted quality is what every caller that does not ask for a smaller
+        // copy gets, so this pins the whole send path to the source picture.
+        assert_eq!(ImageSendQuality::default(), ImageSendQuality::Original);
     }
     #[test]
-    fn standard_image_quality_hashes_like_an_omitted_one() {
+    fn original_image_quality_hashes_like_an_omitted_one() {
         let mut plan = file_plan();
         plan.request.kind = MediaKind::Image;
         let hash = |request: &MediaSendRequest| {
             media_request_hash(request, "source", None, None, None).unwrap()
         };
         let omitted = hash(&plan.request);
-        plan.request.image_quality = Some(ImageSendQuality::Standard);
-        assert_eq!(omitted, hash(&plan.request));
         plan.request.image_quality = Some(ImageSendQuality::Original);
+        assert_eq!(omitted, hash(&plan.request));
+        // A smaller copy is a different request and must not collide with the
+        // identical picture sent at full size.
+        plan.request.image_quality = Some(ImageSendQuality::Standard);
         assert_ne!(omitted, hash(&plan.request));
         plan.request.kind = MediaKind::File;
         assert!(validate_send_source_sizes(&plan.request, 1, None, None).is_err());

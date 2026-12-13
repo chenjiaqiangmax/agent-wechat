@@ -43,7 +43,7 @@ request MediaQuery | object, rejects unknown fields | Options for fetching a sav
 request MediaQuery.quality | string, nullable | `best` (the default), `original`, `standard` or `thumbnail`.
 request MediaSendRequest | object, rejects unknown fields | Request to send an uploaded file, image, video or voice note. Upload the bytes first, then send with the returned source ID.
 request MediaSendRequest.durationMs | integer, nullable, min 0, format uint32 | Length of a voice note in milliseconds. Optional, because the daemon measures the audio itself.
-request MediaSendRequest.imageQuality | string, nullable, values standard|original | `original` includes a full-resolution original; `standard`, the default, offers only compressed standard and thumbnail copies. Only valid for image sends.
+request MediaSendRequest.imageQuality | string, nullable, values original|standard | `standard` offers only compressed standard and thumbnail copies; omitted means `original`, a full-resolution copy. Only valid for image sends.
 request MediaSendRequest.kind | string, required, values image|file|video|voice|sticker | What to send. Stickers cannot be sent.
 request MediaSendRequest.playSeconds | integer, nullable, min 0, format uint32 | Length of a video in seconds, from 1 to 3600. Optional, because the daemon measures the video itself.
 request MediaSendRequest.sourceId | string, required | ID of the uploaded source to send, as returned by the upload route.
@@ -1370,6 +1370,7 @@ route GET /v1/accounts/{a}/contact-requests/{id} | scope read, response NativeCo
 route GET /v1/accounts/{a}/contacts | scope read, query PageQuery, response NativeContactPage, sdk response NativePage<NativeContact> | List contacts and their relationship privacy when available.
 route GET /v1/accounts/{a}/contacts/{id} | scope read, response NativeContact, sdk response NativeContact | Show one contact and its relationship privacy when available.
 route GET /v1/accounts/{a}/cowagent | scope read, response untyped | Show the CowAgent channel of an account: whether it is on, where it sends, which peers may use it, and whether a key is stored. The key itself is never returned.
+route GET /v1/accounts/{a}/cowagent/calls | scope read, query untyped, response untyped | Page through the CowAgent calls made for an account, newest first, to show what was sent and what came back.
 route GET /v1/accounts/{a}/custom-stickers | scope media, response CustomStickerList, sdk response CustomStickerList | Read ordered Saved membership from the official profile without a network refresh.
 route GET /v1/accounts/{a}/custom-stickers/{id} | scope media, response CustomSticker, sdk response CustomSticker | Read one Saved sticker by its stable identity.
 route GET /v1/accounts/{a}/event-log | scope read, query EventQuery, response untyped or sse NativeEvent, sdk response NativeEvent | Read events after a cursor as a JSON page. With Accept: text/event-stream it streams them instead.
@@ -1430,6 +1431,8 @@ route POST /v1/accounts/{a}/contact-requests/{id}/accept | scope admin, idempote
 route POST /v1/accounts/{a}/contact-sync | scope read, response untyped, status 202, sdk response NativeOperation | Start syncing the contact catalog from WeChat. Poll the returned operation.
 route POST /v1/accounts/{a}/contacts/lookup | scope read, request ContactLookupRequest, response untyped | Look up one or two contacts by ID live on WeChat, without saving the result.
 route POST /v1/accounts/{a}/contacts/{id}/refresh | scope read, response untyped, status 202, sdk response NativeOperation | Ask WeChat for the latest contact details and privacy. Poll the returned operation.
+route POST /v1/accounts/{a}/cowagent/discover | scope read, response untyped | Find the CowAgent backend running on this machine and report the addresses that proved they are CowAgent. Read-only: no policy is written, CowAgent's files are untouched, and no key is returned.
+route POST /v1/accounts/{a}/cowagent/test | scope admin, request untyped, response untyped | Call CowAgent once with the given address and key and return its answer, without saving either. The stored policy is unchanged.
 route POST /v1/accounts/{a}/custom-stickers | scope send, idempotency key required, request AddCustomStickerRequest, response MediaJob, status 202, sdk request AddCustomStickerRequest, sdk response MediaJob | Save a prepared or received sticker asynchronously without sending a message.
 route POST /v1/accounts/{a}/disconnect | scope login, response untyped | Close the connection to WeChat but keep the saved login trust.
 route POST /v1/accounts/{a}/forget-credentials | scope login, idempotency key required, request NativeForgetRequest, response untyped, status 202, sdk response NativeOperation | Delete the saved login credentials of the account. The body must confirm.

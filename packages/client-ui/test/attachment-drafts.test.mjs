@@ -74,7 +74,7 @@ test("cumulative limits and invalid additions preserve the existing draft", () =
 test("one send claims the draft, a rejected text admission preserves it, and sign-out cannot resurrect files", () => {
   const drafts = new AttachmentDrafts();
   drafts.add("a", "mei", [file("clip.mov")], supported);
-  drafts.quality("a", "mei", "original");
+  drafts.videoQuality("a", "mei", "original");
   const first = drafts.claim("a", "mei");
   assert.equal(
     drafts.claim("a", "mei"),
@@ -88,7 +88,7 @@ test("one send claims the draft, a rejected text admission preserves it, and sig
   drafts.remove("a", "mei", first.files[0].id);
   assert.equal(drafts.get("a", "mei").files.length, 1);
   assert.equal(drafts.finish(first, false), true);
-  assert.equal(drafts.get("a", "mei").quality, "original");
+  assert.equal(drafts.get("a", "mei").videoQuality, "original");
   const second = drafts.claim("a", "mei");
   drafts.clear("a");
   assert.equal(drafts.finish(second, false), false);
@@ -123,7 +123,8 @@ test("Send creates individual outbox operations with distinct keys and captured 
   );
   t.after(() => outbox.close());
   drafts.add("a", "mei", files, supported);
-  drafts.quality("a", "mei", "original");
+  drafts.imageQuality("a", "mei", "standard");
+  drafts.videoQuality("a", "mei", "original");
   assert.equal(uploads.length, 0, "staging must not upload or send anything");
   const batch = drafts.claim("a", "mei");
   assert.equal(drafts.finish(batch, true), true);
@@ -152,11 +153,11 @@ test("Send creates individual outbox operations with distinct keys and captured 
       item.request.videoQuality,
     ]),
     [
-      ["original", undefined],
+      ["standard", undefined],
       [undefined, "original"],
       [undefined, undefined],
     ],
-    "one Original choice covers the batch's images and videos, never files",
+    "each kind carries its own choice; files never receive either",
   );
   assert.equal(drafts.get("a", "mei").files.length, 0);
   assert.equal(drafts.get("b", "dan").files.length, 1);
