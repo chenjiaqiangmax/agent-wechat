@@ -364,10 +364,17 @@ async fn discover_with(
         result.log_port = from_log;
         let client = client?;
         let mut seen = BTreeSet::new();
-        for (port, source) in known_candidates(from_log, default_port) {
-            seen.insert(port);
-            result.scanned += 1;
-            result.record_probe(port, source, probe_port(&client, port).await);
+        let known: Vec<_> = known_candidates(from_log, default_port)
+            .into_iter()
+            .filter(|(port, _)| seen.insert(*port))
+            .collect();
+        result.scanned += known.len();
+        // 已知候选（日志端口与默认端口）一起并发探测：日志里的端口可能已经
+        // 失效（CowAgent 重启换过端口），若串行等待它超时，默认端口就永远轮不到。
+        // 并发让最坏情况只等一次超时，而不是每个候选各等一次。
+        let ports: Vec<u16> = known.iter().map(|(port, _)| *port).collect();
+        for (&(port, source), outcome) in known.iter().zip(probe_batch(&client, &ports).await?) {
+            result.record_probe(port, source, outcome);
         }
         if result.found.is_empty() {
             let Ok(Ok(ports)) = tokio::task::spawn_blocking(enumerate).await else {
@@ -394,6 +401,11 @@ async fn discover_with(
     }
     if started.elapsed() >= budget {
         result.incomplete = Some(DiscoveryIncomplete::Timeout);
+    }
+    if !result.found.is_empty() {
+        // 命中的候选返回了 CowAgent 自己的响应，是确定的结论；日志端口过期
+        // 这类别的候选超时只说明那个端口没开，不能反过来否定已经找到的实例。
+        result.incomplete = None;
     }
     if result.incomplete.is_some() {
         // 旧客户端不认识中断字段，不可让它把部分命中当成唯一结果。

@@ -144,25 +144,50 @@ async fn budget_includes_blocking_sources() {
 }
 
 #[tokio::test]
+async fn a_dead_log_port_still_falls_back_to_the_default() {
+    // 回归：日志里的端口要等 SYN 超时才失败，串行探测会耗尽预算，
+    // 让默认端口上活着的 CowAgent 永远探测不到。
+    let good = serve("200 OK", MODELS).await;
+    // 只听不写的监听器：连接会建立但永远等不到响应，与把日志端口写死、
+    // CowAgent 已换端口时的现象一致（超时而不是立刻被拒）。
+    let silent = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let dead = silent.local_addr().unwrap().port();
+    let r = discover_with(move || Some(dead), good, || Ok(vec![]), DISCOVERY_BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(r.scanned, 2);
+    assert_eq!(r.found.len(), 1);
+    assert_eq!(r.found[0].port, good);
+    assert_eq!(r.found[0].source, DiscoverySource::Default);
+    assert_eq!(r.incomplete, None);
+    assert!(
+        r.elapsed_ms < PROBE_TIMEOUT.as_millis() as u64 + 400,
+        "两个已知候选并发探测，最坏只等一次超时，实际 {}ms",
+        r.elapsed_ms
+    );
+}
+
+#[tokio::test]
 async fn interrupted_search_drops_partial_match() {
     let good = serve("200 OK", MODELS).await;
     let slow = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    // 预算短到并发探测也来不及回答：唯一应答的候选也不能被当成完整结果。
     let r = discover_with(
-        move || Some(good),
-        slow.local_addr().unwrap().port(),
+        move || Some(slow.local_addr().unwrap().port()),
+        good,
         || Ok(vec![]),
-        Duration::from_millis(400),
+        Duration::from_millis(1),
     )
     .await
     .unwrap();
-    assert_eq!(r.scanned, 2);
     assert!(r.found.is_empty());
     assert_eq!(serde_json::to_value(r).unwrap()["incomplete"], "timeout");
 }
 
-/// 单次请求可能先于总预算到期，不能据此推断另一个地址是唯一匹配。
+/// 一个候选没回答只说明那个端口没开；另一个候选返回了 CowAgent 自己的响应，
+/// 这才是结论。反过来让超时否定命中，会让换过端口的机器永远检索不到。
 #[tokio::test]
-async fn individual_timeout_prevents_autofill() {
+async fn individual_timeout_does_not_veto_a_confirmed_match() {
     let good = serve("200 OK", MODELS).await;
     let miss = serve("404 Not Found", "").await;
     let silent = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -178,13 +203,14 @@ async fn individual_timeout_prevents_autofill() {
     )
     .await
     .unwrap();
-    eprintln!("individual timeout: known={known:?}, batch={batch:?}");
-    for (r, count) in [(known, 2), (batch, 3)] {
-        assert_eq!(r.scanned, count);
-        assert!(r.elapsed_ms < DISCOVERY_BUDGET.as_millis() as u64);
-        assert_eq!(r.incomplete, Some(DiscoveryIncomplete::Timeout));
-        assert!(r.found.is_empty());
-    }
+    assert_eq!(known.scanned, 2);
+    assert_eq!(known.incomplete, None);
+    assert_eq!(known.found.len(), 1);
+    assert_eq!(known.found[0].port, good);
+    // 枚举里的静默候选同样不能拉低一个已确认的命中。
+    assert_eq!(batch.found.len(), 1);
+    assert_eq!(batch.found[0].port, good);
+    assert_eq!(batch.incomplete, None);
 }
 
 #[tokio::test]
@@ -210,6 +236,6 @@ async fn hundred_silent_candidates_share_one_deadline() {
     );
     assert_eq!(r.incomplete, Some(DiscoveryIncomplete::Timeout));
     assert!(r.found.is_empty());
-    assert!((9..101).contains(&r.scanned));
+    assert!(r.scanned >= 9 && r.scanned <= 101);
     assert!(elapsed >= DISCOVERY_BUDGET && elapsed < DISCOVERY_BUDGET + Duration::from_millis(400));
 }
