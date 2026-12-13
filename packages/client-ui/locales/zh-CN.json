@@ -48,7 +48,6 @@
     "image": "图片",
     "includeFullResolutionImage": "发送图片自身分辨率的原始副本，不压缩、不缩放、不重新编码；JPEG 文件原样发送。",
     "includeUnchangedVideoFileAlongside": "同时发送未经处理的原始视频文件。",
-    "originalMediaQuality": "原画质发送",
     "remove": "移除 {{name}}",
     "stagedAttachments": "待发送附件",
     "stagedImage": "待发送图片",

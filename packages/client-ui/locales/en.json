@@ -49,7 +49,6 @@
     "image": "Image",
     "includeFullResolutionImage": "Send each picture at its own resolution, without compression, scaling or re-encoding. JPEG files go out unchanged.",
     "includeUnchangedVideoFileAlongside": "Include the unchanged video file alongside the playback copy.",
-    "originalMediaQuality": "Original media quality",
     "remove": "Remove {{name}}",
     "stagedAttachments": "Staged attachments",
     "stagedImage": "Staged image",

@@ -1370,6 +1370,7 @@ route GET /v1/accounts/{a}/contact-requests/{id} | scope read, response NativeCo
 route GET /v1/accounts/{a}/contacts | scope read, query PageQuery, response NativeContactPage, sdk response NativePage<NativeContact> | List contacts and their relationship privacy when available.
 route GET /v1/accounts/{a}/contacts/{id} | scope read, response NativeContact, sdk response NativeContact | Show one contact and its relationship privacy when available.
 route GET /v1/accounts/{a}/cowagent | scope read, response untyped | Show the CowAgent channel of an account: whether it is on, where it sends, which peers may use it, and whether a key is stored. The key itself is never returned.
+route GET /v1/accounts/{a}/cowagent/calls | scope read, query untyped, response untyped | Page through the CowAgent calls made for an account, newest first, to show what was sent and what came back.
 route GET /v1/accounts/{a}/custom-stickers | scope media, response CustomStickerList, sdk response CustomStickerList | Read ordered Saved membership from the official profile without a network refresh.
 route GET /v1/accounts/{a}/custom-stickers/{id} | scope media, response CustomSticker, sdk response CustomSticker | Read one Saved sticker by its stable identity.
 route GET /v1/accounts/{a}/event-log | scope read, query EventQuery, response untyped or sse NativeEvent, sdk response NativeEvent | Read events after a cursor as a JSON page. With Accept: text/event-stream it streams them instead.
@@ -1431,6 +1432,7 @@ route POST /v1/accounts/{a}/contact-sync | scope read, response untyped, status 
 route POST /v1/accounts/{a}/contacts/lookup | scope read, request ContactLookupRequest, response untyped | Look up one or two contacts by ID live on WeChat, without saving the result.
 route POST /v1/accounts/{a}/contacts/{id}/refresh | scope read, response untyped, status 202, sdk response NativeOperation | Ask WeChat for the latest contact details and privacy. Poll the returned operation.
 route POST /v1/accounts/{a}/cowagent/discover | scope read, response untyped | Find the CowAgent backend running on this machine and report the addresses that proved they are CowAgent. Read-only: no policy is written, CowAgent's files are untouched, and no key is returned.
+route POST /v1/accounts/{a}/cowagent/test | scope admin, request untyped, response untyped | Call CowAgent once with the given address and key and return its answer, without saving either. The stored policy is unchanged.
 route POST /v1/accounts/{a}/custom-stickers | scope send, idempotency key required, request AddCustomStickerRequest, response MediaJob, status 202, sdk request AddCustomStickerRequest, sdk response MediaJob | Save a prepared or received sticker asynchronously without sending a message.
 route POST /v1/accounts/{a}/disconnect | scope login, response untyped | Close the connection to WeChat but keep the saved login trust.
 route POST /v1/accounts/{a}/forget-credentials | scope login, idempotency key required, request NativeForgetRequest, response untyped, status 202, sdk response NativeOperation | Delete the saved login credentials of the account. The body must confirm.

@@ -8004,6 +8004,50 @@
         ]
       }
     },
+    "/v1/accounts/{a}/cowagent/calls": {
+      "get": {
+        "operationId": "listCowagentCalls",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Page through the CowAgent calls made for an account, newest first, to show what was sent and what came back.",
+        "tags": [
+          "cowagent"
+        ]
+      }
+    },
     "/v1/accounts/{a}/cowagent/discover": {
       "post": {
         "operationId": "discoverCowagent",
@@ -8043,6 +8087,59 @@
           }
         ],
         "summary": "Find the CowAgent backend running on this machine and report the addresses that proved they are CowAgent. Read-only: no policy is written, CowAgent's files are untouched, and no key is returned.",
+        "tags": [
+          "cowagent"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/cowagent/test": {
+      "post": {
+        "operationId": "testCowagent",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {},
+              "x-agent-wechat-untyped": true
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Call CowAgent once with the given address and key and return its answer, without saving either. The stored policy is unchanged.",
         "tags": [
           "cowagent"
         ]

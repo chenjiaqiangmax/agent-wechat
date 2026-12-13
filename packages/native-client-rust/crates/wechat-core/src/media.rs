@@ -7472,7 +7472,10 @@ mod tests {
             quality,
         )
         .unwrap();
-        assert_eq!(original, source, "an unnamed quality must keep the source bytes");
+        assert_eq!(
+            original, source,
+            "an unnamed quality must keep the source bytes"
+        );
     }
     #[test]
     fn original_image_quality_converts_other_formats_at_full_resolution() {
